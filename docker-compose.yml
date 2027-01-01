@@ -1,0 +1,88 @@
+# GOS3 — Stack 100% Open Source & Autohospedada (Debian / Docker Engine)
+# Serviços: App Node.js (Better Auth) + PostgreSQL 17 + Postfix SMTP + Caddy HTTPS
+# Uso:
+#   cp .env.example .env   # preencha BETTER_AUTH_SECRET, POSTGRES_PASSWORD, DOMAIN, SMTP_FROM
+#   docker compose up -d --build
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: infraenergia
+      POSTGRES_USER: infraenergia
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations/001_initial_auth_and_session.sql:/docker-entrypoint-initdb.d/001_initial.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U infraenergia -d infraenergia"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  postfix:
+    image: debian:bookworm-slim
+    restart: unless-stopped
+    hostname: mail.${DOMAIN:-infraenergia.local}
+    command: >
+      sh -c "apt-get update -qq &&
+             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postfix ca-certificates rsyslog &&
+             cp /etc/postfix-custom/main.cf /etc/postfix/main.cf &&
+             postconf -e myhostname=mail.${DOMAIN:-infraenergia.local} mydomain=${DOMAIN:-infraenergia.local} &&
+             postfix start-fg"
+    volumes:
+      - ./deploy/postfix/main.cf:/etc/postfix-custom/main.cf:ro
+      - postfix_spool:/var/spool/postfix
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      APP_URL: https://${DOMAIN:-localhost}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Defina BETTER_AUTH_SECRET (>=32 chars) no .env}
+      DATABASE_URL: postgresql://infraenergia:${POSTGRES_PASSWORD}@postgres:5432/infraenergia
+      SMTP_HOST: postfix
+      SMTP_PORT: "25"
+      SMTP_SECURE: "false"
+      SMTP_FROM: ${SMTP_FROM:-no-reply@infraenergia.local}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      ONS_SINTEGRE_USERNAME: ${ONS_SINTEGRE_USERNAME:-}
+      ONS_SINTEGRE_PASSWORD: ${ONS_SINTEGRE_PASSWORD:-}
+      ONS_ARCGIS_TOKEN: ${ONS_ARCGIS_TOKEN:-}
+      QWEN_API_URL: ${QWEN_API_URL:-}
+      QWEN_MODEL: ${QWEN_MODEL:-Qwen/Qwen2.5-Coder-0.5B-Instruct}
+      QWEN_API_KEY: ${QWEN_API_KEY:-}
+      QWEN_RUNTIME_LABEL: ${QWEN_RUNTIME_LABEL:-IBM Server System x}
+    volumes:
+      - app_data:/app/data
+    expose:
+      - "3000"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  postgres_data:
+  postfix_spool:
+  app_data:
+  caddy_data:
+  caddy_config:

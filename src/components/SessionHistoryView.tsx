@@ -1,4 +1,4 @@
-import type { User } from 'firebase/auth';
+import type { AppUser, AuthCapabilities } from '../lib/authClient';
 import {
   Bookmark,
   CheckCircle2,
@@ -15,10 +15,6 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import {
-  FIREBASE_PROJECT_ID,
-  FIRESTORE_DATABASE_ID,
-} from '../lib/firebase';
 import {
   deleteApiProbeHistory,
   deleteSearchHistory,
@@ -41,8 +37,9 @@ interface ServerHealthStatus {
 }
 
 interface SessionHistoryViewProps {
-  user: User | null;
+  user: AppUser | null;
   authReady: boolean;
+  authCaps: AuthCapabilities | null;
   session: UserSessionRecord | null;
   serverHealth: ServerHealthStatus | null;
   authError?: string | null;
@@ -68,6 +65,7 @@ function formatDateTime(ms: number | null): string {
 export function SessionHistoryView({
   user,
   authReady,
+  authCaps,
   session,
   serverHealth,
   authError,
@@ -125,7 +123,7 @@ export function SessionHistoryView({
       setError(
         err instanceof Error
           ? err.message
-          : 'Falha ao carregar histórico da sua sessão no Firestore.'
+          : 'Falha ao carregar histórico da sua sessão no banco de dados.'
       );
     } finally {
       setLoading(false);
@@ -147,11 +145,13 @@ export function SessionHistoryView({
       } else if (authMode === 'register') {
         await onRegisterEmail(emailInput.trim(), passwordInput, nameInput.trim());
         setInfoMsg(
-          'Conta criada! Enviamos um e-mail de verificação. Confirme o link para liberar gravação segura no Firestore.'
+          authCaps?.smtpConfigured
+            ? 'Conta criada! Enviamos um e-mail de verificação via SMTP próprio (Postfix).'
+            : 'Conta criada no banco próprio (Better Auth)! Sessão iniciada imediatamente.'
         );
       } else {
         await onResetPassword(emailInput.trim());
-        setInfoMsg('E-mail de redefinição de senha enviado (verifique caixa de entrada e spam).');
+        setInfoMsg('E-mail de redefinição enviado via SMTP próprio (Postfix).');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Falha na autenticação por e-mail.');
@@ -198,14 +198,14 @@ export function SessionHistoryView({
     setSearchHistory((prev) => prev.filter((item) => item.id !== id));
   }
 
-  const emailUnverified = Boolean(user && !user.emailVerified);
+  const emailUnverified = Boolean(user && authCaps?.emailVerificationRequired && !user.emailVerified);
 
   return (
     <div className="max-w-[1440px] mx-auto px-6 py-6 space-y-8">
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-4">
         <div>
           <div className="text-xs text-slate-400">
-            Persistência Cloud Firestore · Isolada por UID
+            Better Auth (MIT) · {authCaps?.dbLabel ?? 'SQLite WAL / PostgreSQL'} · 100% Open Source & Autohospedado
           </div>
           <h2 className="text-xl font-semibold text-white mt-0.5">
             Minha Sessão, Histórico e Integrações ONS
@@ -245,8 +245,8 @@ export function SessionHistoryView({
           <div className="flex items-start gap-2">
             <Mail className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <span>
-              Seu e-mail ainda não foi verificado. As regras de segurança do Firestore exigem{' '}
-              <code className="font-mono">email_verified == true</code> para salvar alterações.
+              Seu e-mail ainda não foi verificado. Quando o SMTP próprio (Postfix) está ativo, a
+              gravação autenticada exige <code className="font-mono">emailVerified == true</code>.
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -319,10 +319,28 @@ export function SessionHistoryView({
                   : '499 Token Required (opcional)'}
               </dd>
             </div>
-            <div className="py-2 flex flex-col gap-1">
-              <dt className="text-slate-400">Banco Firestore</dt>
-              <dd className="font-mono text-[11px] text-slate-300 break-all">
-                {FIREBASE_PROJECT_ID} / {FIRESTORE_DATABASE_ID}
+            <div className="py-2 flex items-center justify-between gap-3">
+              <dt className="text-slate-300">Autenticação & Sessões</dt>
+              <dd className="text-emerald-400 font-medium">Better Auth (self-hosted, sem Firebase)</dd>
+            </div>
+            <div className="py-2 flex items-center justify-between gap-3">
+              <dt className="text-slate-300">Banco de dados próprio</dt>
+              <dd className="font-mono text-[11px] text-slate-200">
+                {authCaps?.dbLabel ?? 'SQLite WAL / PostgreSQL'}
+              </dd>
+            </div>
+            <div className="py-2 flex items-center justify-between gap-3">
+              <dt className="text-slate-300">SMTP próprio (Postfix)</dt>
+              <dd
+                className={
+                  authCaps?.smtpConfigured
+                    ? 'text-emerald-400 font-medium'
+                    : 'text-amber-400 font-medium'
+                }
+              >
+                {authCaps?.smtpConfigured
+                  ? `Ativo (${authCaps.smtpHost})`
+                  : 'Não configurado (opcional em dev)'}
               </dd>
             </div>
           </dl>
@@ -330,18 +348,23 @@ export function SessionHistoryView({
           <div className="flex items-start gap-2 rounded-md border border-sky-900/60 bg-sky-950/30 p-3 text-[11px] text-sky-200 leading-relaxed">
             <Info className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
             <span>
-              <strong>Conta do app ≠ Conta SINtegre:</strong> entrar com Google ou E-mail/Senha isola
-              apenas sua sessão e histórico no Firestore. Sua credencial ONS-SINtegre (
-              <code className="font-mono">ONS_SINTEGRE_USERNAME</code> /{' '}
-              <code className="font-mono">ONS_SINTEGRE_PASSWORD</code>) pode ser de outra conta e
-              fica somente nas variáveis de ambiente do servidor.
+              <strong>Conta do app ≠ Conta SINtegre:</strong> entrar com e-mail/senha (ou Google
+              opcional) autentica apenas sua sessão própria no servidor. Mesmo usando um e-mail
+              Google vinculado ao SINtegre, as 9 APIs protegidas de{' '}
+              <code className="font-mono">integra.ons.org.br</code> exigem credenciais OAuth
+              próprias do servidor (<code className="font-mono">ONS_SINTEGRE_USERNAME</code> /{' '}
+              <code className="font-mono">ONS_SINTEGRE_PASSWORD</code>).
             </span>
           </div>
         </div>
 
         <div className="border border-slate-800 bg-[#0d1320] rounded-lg p-5 space-y-4">
           <h3 className="text-sm font-semibold text-white">
-            {user ? 'Preferências Persistidas da Sessão' : 'Entrar na Sessão (E-mail/Senha ou Google)'}
+            {user
+              ? 'Preferências Persistidas da Sessão'
+              : authCaps?.googleEnabled
+                ? 'Entrar na Sessão (E-mail/Senha ou Google opcional)'
+                : 'Entrar na Sessão (E-mail e Senha — Better Auth)'}
           </h3>
 
           {user && session ? (
@@ -465,11 +488,11 @@ export function SessionHistoryView({
                       id="auth-password"
                       type="password"
                       required
-                      minLength={6}
+                      minLength={8}
                       autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
                       value={passwordInput}
                       onChange={(e) => setPasswordInput(e.target.value)}
-                      placeholder="Mínimo 6 caracteres"
+                      placeholder="Mínimo 8 caracteres"
                       className="w-full px-3 py-2 text-xs bg-slate-900 border border-slate-700 rounded-md text-slate-100 focus:outline-none focus:border-sky-500"
                     />
                   </div>
@@ -493,20 +516,24 @@ export function SessionHistoryView({
                 </button>
               </form>
 
-              <div className="flex items-center gap-3">
-                <div className="h-px flex-1 bg-slate-800" />
-                <span className="text-[11px] text-slate-500">ou</span>
-                <div className="h-px flex-1 bg-slate-800" />
-              </div>
+              {authCaps?.googleEnabled && (
+                <>
+                  <div className="flex items-center gap-3">
+                    <div className="h-px flex-1 bg-slate-800" />
+                    <span className="text-[11px] text-slate-500">ou</span>
+                    <div className="h-px flex-1 bg-slate-800" />
+                  </div>
 
-              <button
-                type="button"
-                onClick={() => void onSignInGoogle()}
-                className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md border border-slate-700 bg-slate-900 text-white hover:bg-slate-800 transition-colors"
-              >
-                <LogIn className="w-3.5 h-3.5 text-sky-400" />
-                <span>Entrar com Google clássico</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => void onSignInGoogle()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md border border-slate-700 bg-slate-900 text-white hover:bg-slate-800 transition-colors"
+                  >
+                    <LogIn className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Entrar com Google (opcional)</span>
+                  </button>
+                </>
+              )}
 
               {authError && (
                 <div
@@ -518,11 +545,10 @@ export function SessionHistoryView({
               )}
 
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Cada método acessa sua sessão isolada por <code className="font-mono">uid</code> no
-                Firestore. Mesmo se você usar o mesmo e-mail no ONS-SINtegre, o login Google não
-                repassa sua senha ao servidor: configure <code className="font-mono">ONS_SINTEGRE_USERNAME</code> e{' '}
-                <code className="font-mono">ONS_SINTEGRE_PASSWORD</code> nos segredos do servidor para
-                liberar as 9 APIs protegidas.
+                Cadastro e login funcionam integralmente sem Google e sem Firebase, via{' '}
+                <code className="font-mono">Better Auth</code> com cookies HTTP-only e banco próprio
+                ({authCaps?.dbLabel ?? 'SQLite WAL / PostgreSQL'}). As 9 APIs protegidas do
+                ONS-SINtegre usam exclusivamente as variáveis de ambiente do servidor.
               </p>
             </div>
           )}

@@ -9,7 +9,7 @@ import {
   type MapLayerMouseEvent,
 } from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
-import type { User } from 'firebase/auth';
+import type { AppUser } from '../lib/authClient';
 import {
   Bookmark,
   Check,
@@ -95,7 +95,7 @@ interface SinMapViewProps {
   latestEar: OnsEarPoint[];
   reservoirsGeoJson: FeatureCollection<Point, OnsReservoirProperties> | null;
   onRefreshSummary: () => void;
-  user: User | null;
+  user: AppUser | null;
   sessionLoaded?: boolean;
   initialVoltageFilter?: VoltageFilterId;
   initialLayerPrefs?: Record<string, boolean>;

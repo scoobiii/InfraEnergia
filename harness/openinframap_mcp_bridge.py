@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-OpenInfraMap ONS SIN — Python 3.11+ MCP Harness Bridge (Pydantic v2)
+OpenInfraMap ONS SIN — DeepSeek Harness · Python 3.11+ MCP Bridge (Pydantic v2)
 
-Conecta um servidor local OpenAI-compatible (llama-server, Ollama ou vLLM
-rodando Qwen2.5-Coder-0.5B-Instruct ou superior) ao endpoint JSON-RPC 2.0
-`POST /api/mcp` do backend OpenInfraMap ONS SIN.
+Conecta um servidor OpenAI-compatible (llama-server, Ollama ou vLLM rodando
+Qwen2.5-Coder-0.5B-Instruct ou superior em IBM Server System x, CI Runner ou local)
+ao endpoint JSON-RPC 2.0 `POST /api/mcp` do backend OpenInfraMap ONS SIN.
 
 Regra Zero: nunca simula inferência. Se o endpoint Qwen ou o backend MCP
 estiverem indisponíveis, falha explicitamente com código de saída != 0.
@@ -13,6 +13,7 @@ Uso:
   export MCP_ENDPOINT_URL="http://localhost:3000/api/mcp"
   export QWEN_API_URL="http://localhost:8080/v1"
   export QWEN_MODEL="Qwen/Qwen2.5-Coder-0.5B-Instruct"
+  export QWEN_RUNTIME_LABEL="IBM Server System x"
   python3 harness/openinframap_mcp_bridge.py "Qual a capacidade solar UFV ativa no ONS?"
 """
 
@@ -20,12 +21,23 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
+
+AXIS_BY_TOOL: dict[str, str] = {
+    "search_global_infra_and_places": "oim",
+    "get_ons_realtime_balance": "sin",
+    "get_ons_solar_capacity": "sin",
+    "get_sinmaps_counts": "grid",
+    "get_sintegre_api_status": "grid",
+    "run_vuc_validation": "vuc",
+}
 
 
 class JsonRpcRequest(BaseModel):
@@ -58,6 +70,21 @@ class HarnessError(RuntimeError):
     """Explicit typed upstream or protocol error (never silent fallback)."""
 
 
+def encode_stv1_wire(fn_name: str, args: dict[str, Any], profile: str = "active-workspace") -> str:
+    axis = AXIS_BY_TOOL.get(fn_name.strip(), "grid")
+    pairs: list[str] = []
+    for key in sorted(args.keys()):
+        val = args[key]
+        if val is None:
+            continue
+        rendered = json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else str(val)
+        cleaned = rendered.replace("\n", " ").replace("|", " ").replace(";", " ").strip()
+        if cleaned:
+            pairs.append(f"{key}={cleaned}")
+    body = ";".join(pairs) if pairs else "_"
+    return f"STv1|{axis}|{fn_name}|{body}|p={profile}"
+
+
 def post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: float = 30.0) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
     req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -87,7 +114,13 @@ def call_mcp(endpoint: str, req_id: int, method: Literal["initialize", "tools/li
     return parsed
 
 
-def call_qwen(base_url: str, model: str, api_key: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> QwenMessage:
+def call_qwen(
+    base_url: str,
+    model: str,
+    api_key: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[QwenMessage, dict[str, Any]]:
     endpoint = base_url.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
@@ -106,14 +139,19 @@ def call_qwen(base_url: str, model: str, api_key: str, messages: list[dict[str, 
     choices = raw.get("choices")
     if not isinstance(choices, list) or not choices:
         raise HarnessError(f"Resposta inválida do servidor Qwen ({endpoint}): campo choices ausente.")
-    return QwenMessage.model_validate(choices[0]["message"])
+    usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+    return QwenMessage.model_validate(choices[0]["message"]), usage
 
 
 def main() -> int:
+    t0 = time.monotonic()
     mcp_url = os.environ.get("MCP_ENDPOINT_URL", "http://localhost:3000/api/mcp").strip()
     qwen_url = os.environ.get("QWEN_API_URL", "").strip()
     qwen_model = os.environ.get("QWEN_MODEL", "Qwen/Qwen2.5-Coder-0.5B-Instruct").strip()
     qwen_key = os.environ.get("QWEN_API_KEY", "").strip()
+    runtime_label = os.environ.get("QWEN_RUNTIME_LABEL", "").strip() or (
+        "CI Runner" if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") else f"Local ({platform.node() or 'host'})"
+    )
 
     if not qwen_url:
         print(
@@ -147,15 +185,17 @@ def main() -> int:
         {
             "role": "system",
             "content": (
-                "Você é o assistente técnico do OpenInfraMap ONS SIN. "
+                "Você é o assistente técnico do DeepSeek Harness no OpenInfraMap ONS SIN. "
                 "Nunca invente números: use sempre as ferramentas MCP fornecidas e responda em português do Brasil."
             ),
         },
         {"role": "user", "content": prompt},
     ]
 
-    print(f"[MCP] initialize OK: {(init_resp.result or {}).get('serverInfo', {})}", file=sys.stderr)
-    first_reply = call_qwen(qwen_url, qwen_model, qwen_key, messages, openai_tools)
+    print(f"[HARNESS] runtime={runtime_label} model={qwen_model} server={(init_resp.result or {}).get('serverInfo', {})}", file=sys.stderr)
+    first_reply, usage_1 = call_qwen(qwen_url, qwen_model, qwen_key, messages, openai_tools)
+    total_prompt_tokens = int(usage_1.get("prompt_tokens") or 0)
+    total_completion_tokens = int(usage_1.get("completion_tokens") or 0)
 
     if first_reply.tool_calls:
         messages.append(first_reply.model_dump(exclude_none=True))
@@ -163,7 +203,7 @@ def main() -> int:
             fn = tc["function"]
             fn_name = fn["name"]
             fn_args = json.loads(fn.get("arguments") or "{}")
-            print(f"[MCP] tools/call {fn_name}({fn_args})", file=sys.stderr)
+            print(f"[STv1] {encode_stv1_wire(fn_name, fn_args)}", file=sys.stderr)
             tool_resp = call_mcp(mcp_url, idx, "tools/call", {"name": fn_name, "arguments": fn_args})
             messages.append(
                 {
@@ -172,11 +212,21 @@ def main() -> int:
                     "content": json.dumps(tool_resp.result, ensure_ascii=False),
                 }
             )
-        final_reply = call_qwen(qwen_url, qwen_model, qwen_key, messages)
+        final_reply, usage_2 = call_qwen(qwen_url, qwen_model, qwen_key, messages)
+        total_prompt_tokens += int(usage_2.get("prompt_tokens") or 0)
+        total_completion_tokens += int(usage_2.get("completion_tokens") or 0)
         print(final_reply.content or "")
     else:
         print(first_reply.content or "")
 
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    total_tokens = total_prompt_tokens + total_completion_tokens
+    load_str = f"{os.getloadavg()[0]:.2f}" if hasattr(os, "getloadavg") else "n/a"
+    print(
+        f"[USAGE] latency_ms={elapsed_ms} prompt_tokens={total_prompt_tokens} "
+        f"completion_tokens={total_completion_tokens} total_tokens={total_tokens} load_1m={load_str}",
+        file=sys.stderr,
+    )
     return 0
 
 

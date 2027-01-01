@@ -1,4 +1,4 @@
-import type { User } from 'firebase/auth';
+import type { AppUser } from '../lib/authClient';
 import {
   CheckCircle2,
   ExternalLink,
@@ -19,7 +19,7 @@ import {
 import { collectAllApiTags, filterOnsApis } from '../utils/onsParsers';
 
 interface ApiExplorerViewProps {
-  user: User | null;
+  user: AppUser | null;
   onRequestSignIn?: () => void;
 }
 

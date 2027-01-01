@@ -33,11 +33,18 @@ export const BalanceToolArgsSchema = z.object({
   subsystem: z.enum(['SIN', 'SECO', 'S', 'NE', 'N']).optional().default('SIN'),
 });
 
+export const QwenHistoryMessageSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  content: z.string().trim().min(1).max(4000),
+});
+
 export const QwenChatRequestSchema = z.object({
   prompt: z.string().trim().min(1).max(2000),
   systemContext: z.string().trim().max(1500).optional(),
   useMcpTools: z.boolean().optional().default(true),
   model: z.string().trim().min(1).max(120).optional(),
+  wireFormat: z.enum(['stv1', 'json']).optional().default('stv1'),
+  history: z.array(QwenHistoryMessageSchema).max(16).optional().default([]),
 });
 
 export interface McpToolDefinition {

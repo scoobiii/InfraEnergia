@@ -1,15 +1,3 @@
-import {
-  createUserWithEmailAndPassword,
-  onAuthStateChanged,
-  reload,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-  type User,
-} from 'firebase/auth';
 import type { FeatureCollection, Point } from 'geojson';
 import { LogIn, RefreshCw, User as UserIcon } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -22,11 +10,12 @@ import { SinMapView } from './components/SinMapView';
 import { SindatTablesView } from './components/SindatTablesView';
 import { VucValidationView } from './components/VucValidationView';
 import {
-  auth,
-  formatAuthErrorMessage,
-  googleProvider,
-  testConnection,
-} from './lib/firebase';
+  authClient,
+  formatBetterAuthError,
+  toAppUser,
+  type AppUser,
+  type AuthCapabilities,
+} from './lib/authClient';
 import type {
   SessionTabId,
   SubsystemCode,
@@ -62,6 +51,11 @@ interface ServerHealthStatus {
   sintegreConfigured: boolean;
   arcgisTokenConfigured: boolean;
   restrictedArcgisFolders: string[];
+  authProvider?: string;
+  dbEngine?: 'sqlite' | 'postgresql';
+  dbLabel?: string;
+  smtpConfigured?: boolean;
+  googleEnabled?: boolean;
 }
 
 const NAV_ITEMS: ReadonlyArray<{ id: Exclude<SessionTabId, 'session'>; label: string }> = [
@@ -85,15 +79,16 @@ export default function App() {
     OnsReservoirProperties
   > | null>(null);
   const [serverHealth, setServerHealth] = useState<ServerHealthStatus | null>(null);
+  const [authCaps, setAuthCaps] = useState<AuthCapabilities | null>(null);
   const [loadingGlobal, setLoadingGlobal] = useState(false);
   const [customLayerSummary, setCustomLayerSummary] = useState<{
     name: string;
     count: number;
   } | null>(null);
 
-  // Firebase Auth & per-user Firestore session state
+  // Self-hosted Better Auth & SQLite/PostgreSQL session state (zero Firebase)
   const [authReady, setAuthReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<AppUser | null>(null);
   const [session, setSession] = useState<UserSessionRecord | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const prefTimerRef = useRef<number | null>(null);
@@ -107,39 +102,45 @@ export default function App() {
     }>
   >({});
 
-  useEffect(() => {
-    void testConnection();
-  }, []);
-
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
-      setUser(currentUser);
-      setAuthReady(true);
-      if (!currentUser) {
-        setSession(null);
-        return;
+  const refreshAuthSession = useCallback(async () => {
+    try {
+      const [capsResp, sessResp] = await Promise.allSettled([
+        fetch('/api/auth/capabilities', { credentials: 'include' }),
+        authClient.getSession(),
+      ]);
+      if (capsResp.status === 'fulfilled' && capsResp.value.ok) {
+        setAuthCaps((await capsResp.value.json()) as AuthCapabilities);
       }
-      if (!currentUser.emailVerified) {
-        setSession(null);
-        return;
-      }
-      void (async () => {
+      if (sessResp.status === 'fulfilled' && sessResp.value.data?.user) {
+        const mapped = toAppUser(sessResp.value.data.user);
+        setUser(mapped);
         try {
-          const rec = await loadOrCreateUserSession(currentUser);
+          const rec = await loadOrCreateUserSession(mapped);
           setSession(rec);
           setActiveTab(rec.lastTab);
           setAuthError(null);
         } catch (err) {
+          setSession(null);
           setAuthError(
             err instanceof Error
               ? err.message
-              : 'Erro ao carregar sessão do Firestore.'
+              : 'Erro ao carregar sessão do banco de dados.'
           );
         }
-      })();
-    });
-    return unsubscribe;
+      } else {
+        setUser(null);
+        setSession(null);
+      }
+    } catch (err) {
+      setAuthError(formatBetterAuthError(err));
+    } finally {
+      setAuthReady(true);
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshAuthSession();
+  }, [refreshAuthSession]);
 
   const schedulePreferenceSave = useCallback(
     (
@@ -151,7 +152,8 @@ export default function App() {
         layerPrefs: Record<string, boolean>;
       }>
     ) => {
-      if (!user || !user.emailVerified) return;
+      if (!user) return;
+      if (authCaps?.emailVerificationRequired && !user.emailVerified) return;
       setSession((prev) => (prev ? { ...prev, ...patch } : prev));
       pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
       if (prefTimerRef.current !== null) {
@@ -165,9 +167,9 @@ export default function App() {
         void updateUserSessionPreferences(targetUid, merged).catch((err) => {
           console.error('Failed to persist session preferences:', err);
         });
-      }, 1200);
+      }, 600);
     },
-    [user]
+    [user, authCaps?.emailVerificationRequired]
   );
 
   useEffect(() => {
@@ -181,7 +183,7 @@ export default function App() {
   const handleSelectTab = useCallback(
     (tab: SessionTabId) => {
       setActiveTab(tab);
-      if (user && user.emailVerified) {
+      if (user) {
         schedulePreferenceSave({ lastTab: tab });
       }
     },
@@ -190,54 +192,83 @@ export default function App() {
 
   const handleSignInGoogle = useCallback(async () => {
     setAuthError(null);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      setAuthError(formatAuthErrorMessage(err));
+    if (!authCaps?.googleEnabled) {
+      setAuthError(
+        'Google OAuth opcional não configurado neste servidor. Use e-mail e senha (Better Auth).'
+      );
+      return;
     }
-  }, []);
+    try {
+      const res = await authClient.signIn.social({
+        provider: 'google',
+        callbackURL: window.location.origin,
+      });
+      if (res.error) {
+        setAuthError(formatBetterAuthError(res.error));
+      }
+    } catch (err) {
+      setAuthError(formatBetterAuthError(err));
+    }
+  }, [authCaps?.googleEnabled]);
 
-  const handleSignInEmail = useCallback(async (email: string, password: string) => {
-    setAuthError(null);
-    await signInWithEmailAndPassword(auth, email, password);
-  }, []);
+  const handleSignInEmail = useCallback(
+    async (email: string, password: string) => {
+      setAuthError(null);
+      const res = await authClient.signIn.email({ email, password });
+      if (res.error) {
+        throw new Error(formatBetterAuthError(res.error));
+      }
+      await refreshAuthSession();
+    },
+    [refreshAuthSession]
+  );
 
   const handleRegisterEmail = useCallback(
     async (email: string, password: string, displayName: string) => {
       setAuthError(null);
-      const cred = await createUserWithEmailAndPassword(auth, email, password);
-      if (displayName) {
-        await updateProfile(cred.user, { displayName });
+      const res = await authClient.signUp.email({
+        email,
+        password,
+        name: displayName || email.split('@')[0],
+      });
+      if (res.error) {
+        throw new Error(formatBetterAuthError(res.error));
       }
-      await sendEmailVerification(cred.user);
+      await refreshAuthSession();
     },
-    []
+    [refreshAuthSession]
   );
 
   const handleResetPassword = useCallback(async (email: string) => {
     setAuthError(null);
-    await sendPasswordResetEmail(auth, email);
-  }, []);
-
-  const handleResendVerification = useCallback(async () => {
-    if (!auth.currentUser) return;
-    await sendEmailVerification(auth.currentUser);
-  }, []);
-
-  const handleReloadUser = useCallback(async () => {
-    if (!auth.currentUser) return;
-    await reload(auth.currentUser);
-    const refreshed = auth.currentUser;
-    setUser(refreshed);
-    if (refreshed.emailVerified) {
-      const rec = await loadOrCreateUserSession(refreshed);
-      setSession(rec);
+    const res = await authClient.requestPasswordReset({
+      email,
+      redirectTo: `${window.location.origin}/?reset=1`,
+    });
+    if (res.error) {
+      throw new Error(formatBetterAuthError(res.error));
     }
   }, []);
 
+  const handleResendVerification = useCallback(async () => {
+    if (!user?.email) return;
+    const res = await authClient.sendVerificationEmail({
+      email: user.email,
+      callbackURL: window.location.origin,
+    });
+    if (res.error) {
+      throw new Error(formatBetterAuthError(res.error));
+    }
+  }, [user?.email]);
+
+  const handleReloadUser = useCallback(async () => {
+    await refreshAuthSession();
+  }, [refreshAuthSession]);
+
   const handleSignOut = useCallback(async () => {
     setAuthError(null);
-    await signOut(auth);
+    await authClient.signOut();
+    setUser(null);
     setSession(null);
   }, []);
 
@@ -406,6 +437,7 @@ export default function App() {
           <SessionHistoryView
             user={user}
             authReady={authReady}
+            authCaps={authCaps}
             session={session}
             serverHealth={serverHealth}
             authError={authError}

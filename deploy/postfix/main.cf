@@ -1,0 +1,30 @@
+# GOS3 — Configuração base Postfix SMTP próprio (Debian Bookworm)
+# Ajuste myhostname/mydomain via docker-compose ou postconf e configure DNS SPF, DKIM e DMARC.
+#
+# Exemplo de registros DNS (substitua SEU_IP e SEU_DOMINIO):
+#   SPF:   TXT  @                     "v=spf1 ip4:SEU_IP -all"
+#   DKIM:  TXT  mail._domainkey       "v=DKIM1; k=rsa; p=SUA_CHAVE_PUBLICA_OPENDKIM"
+#   DMARC: TXT  _dmarc                "v=DMARC1; p=quarantine; rua=mailto:postmaster@SEU_DOMINIO"
+
+smtpd_banner = $myhostname ESMTP Postfix (InfraEnergia)
+biff = no
+append_dot_mydomain = no
+compatibility_level = 3.6
+
+inet_interfaces = all
+inet_protocols = ipv4
+mydestination = $myhostname, localhost.$mydomain, localhost
+mynetworks = 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+
+# Apenas clientes internos da rede Docker podem retransmitir e-mails (evita open relay)
+smtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination
+smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination
+
+# TLS oportunista para saída SMTP
+smtp_tls_security_level = may
+smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt
+smtpd_tls_security_level = may
+
+message_size_limit = 10485760
+mailbox_size_limit = 0
+maillog_file = /dev/stdout
