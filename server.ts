@@ -63,6 +63,15 @@ import {
   validateUpstreamUrl,
 } from './src/server/securityGuards.ts';
 import { verifyFirebaseIdToken, type VerifiedFirebaseToken } from './src/server/firebaseTokenVerifier.ts';
+import {
+  fetchCargaSerie,
+  fetchCoberturaBalanco,
+  fetchCoberturaCapacidadeSolar,
+  fetchCoberturaHidrologiaEar,
+  fetchEnergyDataBrStatus,
+  getEnergyDataBrConfig,
+  withFallback,
+} from './src/server/energyDataBrClient.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -377,17 +386,7 @@ async function fetchAllArcGisGeoJson(layerId: 0 | 1 | 2 | 3) {
   return { ...saved.data, fetchedAt: saved.fetchedAt, cached: false };
 }
 
-async function fetchBalanceData() {
-  const cacheKey = 'ons_balance_2026';
-  const hit = getCached<{
-    series: ReturnType<typeof parseBalanceCsv>;
-    latestSin: ReturnType<typeof aggregateSinLatestBalance>;
-    sourceUrl: string;
-  }>(cacheKey);
-  if (hit) {
-    return { ...hit.data, fetchedAt: hit.fetchedAt, cached: true };
-  }
-
+async function fetchBalanceLive() {
   const sourceUrl =
     'https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/balanco_energia_subsistema_ho/BALANCO_ENERGIA_SUBSISTEMA_2026.csv';
   const resp = await safeUpstreamFetch(sourceUrl, {}, 25_000);
@@ -397,12 +396,78 @@ async function fetchBalanceData() {
   const csv = await resp.text();
   const series = parseBalanceCsv(csv, 96);
   const latestSin = aggregateSinLatestBalance(series);
-  const payload = { series, latestSin, sourceUrl };
+  return { series, latestSin, sourceUrl };
+}
+
+async function fetchBalanceData() {
+  const cacheKey = 'ons_balance_2026';
+  const hit = getCached<{
+    series: ReturnType<typeof parseBalanceCsv>;
+    latestSin: ReturnType<typeof aggregateSinLatestBalance>;
+    sourceUrl: string;
+    dataSource?: string;
+    asOf?: string | null;
+    fallbackUsed?: boolean;
+  }>(cacheKey);
+  if (hit) {
+    return { ...hit.data, fetchedAt: hit.fetchedAt, cached: true };
+  }
+
+  const cfg = getEnergyDataBrConfig();
+  const { data, meta } = await withFallback(
+    cfg,
+    async (baseUrl) => {
+      const series = await fetchCoberturaBalanco(cfg);
+      const latestSin = aggregateSinLatestBalance(series);
+      return {
+        data: { series, latestSin, sourceUrl: `${baseUrl}/cobertura/balanco` },
+        sourceUrl: `${baseUrl}/cobertura/balanco`,
+        asOf: latestSin.din_instante,
+        empty: series.length === 0,
+      };
+    },
+    fetchBalanceLive
+  );
+  const payload = {
+    ...data,
+    dataSource: meta.dataSource,
+    asOf: meta.asOf ?? data.latestSin.din_instante,
+    fallbackUsed: meta.fallbackUsed,
+    ...(meta.fallbackReason ? { fallbackReason: meta.fallbackReason } : {}),
+  };
   const saved = setCached(cacheKey, payload);
   return { ...saved.data, fetchedAt: saved.fetchedAt, cached: false };
 }
 
 async function fetchHydrologyData() {
+  const edbCfg = getEnergyDataBrConfig();
+  if (edbCfg.mode !== 'direct') {
+    try {
+      const earFromEdb = await fetchCoberturaHidrologiaEar(edbCfg);
+      if (earFromEdb.length > 0) {
+        const reservoirsSourceUrl =
+          'https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/reservatorio/RESERVATORIOS.csv';
+        const resResp = await safeUpstreamFetch(reservoirsSourceUrl, {}, 20_000);
+        if (!resResp.ok) throw new Error(`ONS S3 Reservatorios HTTP ${resResp.status}`);
+        const reservoirsGeoJson = parseReservoirsCsv(await resResp.text());
+        const latestDate = earFromEdb.reduce((m, r) => (r.ear_data > m ? r.ear_data : m), earFromEdb[0].ear_data);
+        const payload = {
+          earSeries: earFromEdb,
+          latestEarBySubsystem: earFromEdb.filter((r) => r.ear_data === latestDate),
+          reservoirsGeoJson,
+          earSourceUrl: `${edbCfg.baseUrl}/cobertura/hidrologia`,
+          reservoirsSourceUrl,
+          dataSource: 'energy-data-br' as const,
+          asOf: latestDate,
+          fallbackUsed: false,
+        };
+        const saved = setCached('ons_hydrology_2026', payload);
+        return { ...saved.data, fetchedAt: saved.fetchedAt, cached: false };
+      }
+    } catch {
+      // cai para o fluxo ONS ao vivo abaixo (fallback)
+    }
+  }
   const cacheKey = 'ons_hydrology_2026';
   const hit = getCached<{
     earSeries: ReturnType<typeof parseEarCsv>;
@@ -443,12 +508,51 @@ async function fetchHydrologyData() {
     reservoirsGeoJson,
     earSourceUrl,
     reservoirsSourceUrl,
+    dataSource: 'ons-live' as const,
+    asOf: latestDate || null,
+    fallbackUsed: edbCfg.mode !== 'direct',
   };
   const saved = setCached(cacheKey, payload);
   return { ...saved.data, fetchedAt: saved.fetchedAt, cached: false };
 }
 
 async function fetchCargaData(codArea: 'SECO' | 'S' | 'NE' | 'N', days: number) {
+  const edbCfg = getEnergyDataBrConfig();
+  if (edbCfg.mode !== 'direct' && codArea !== 'SECO') {
+    try {
+      const endD = new Date();
+      const startD = new Date(endD.getTime() - days * 24 * 60 * 60 * 1000);
+      const fmt = (d: Date) => d.toISOString().slice(0, 10);
+      const serie = (await fetchCargaSerie(edbCfg, {
+        area: codArea,
+        inicio: fmt(startD),
+        fim: fmt(endD),
+      })) as Array<Record<string, unknown>>;
+      if (Array.isArray(serie) && serie.length > 0) {
+        const verificada = serie.map((r) => ({
+          cod_areacarga: codArea,
+          din_referenciautc: r.data ?? r.din_referenciautc ?? null,
+          val_cargaglobal: r.carga ?? r.val_cargaglobal ?? null,
+        }));
+        const payload = {
+          cod_areacarga: codArea,
+          dat_inicio: fmt(startD),
+          dat_fim: fmt(endD),
+          verificada,
+          programada: [] as unknown[],
+          verificadaUrl: `${edbCfg.baseUrl}/carga/serie?area=${codArea}`,
+          programadaUrl: '',
+          dataSource: 'energy-data-br' as const,
+          asOf: fmt(endD),
+          fallbackUsed: false,
+        };
+        const saved = setCached(`ons_carga_${codArea}_${days}`, payload, 5 * 60 * 1000);
+        return { ...saved.data, fetchedAt: saved.fetchedAt, cached: false };
+      }
+    } catch {
+      // fallback ONS ao vivo abaixo
+    }
+  }
   const cacheKey = `ons_carga_${codArea}_${days}`;
   const hit = getCached<{
     cod_areacarga: string;
@@ -492,6 +596,9 @@ async function fetchCargaData(codArea: 'SECO' | 'S' | 'NE' | 'N', days: number) 
     programada: Array.isArray(programada) ? programada : [],
     verificadaUrl,
     programadaUrl,
+    dataSource: 'ons-live' as const,
+    asOf: dat_fim,
+    fallbackUsed: edbCfg.mode !== 'direct',
   };
   const saved = setCached(cacheKey, payload, 5 * 60 * 1000);
   return { ...saved.data, fetchedAt: saved.fetchedAt, cached: false };
@@ -535,6 +642,25 @@ async function fetchOnsSolarCapacityData() {
       cached: true,
     };
   }
+  const edbCfg = getEnergyDataBrConfig();
+  if (edbCfg.mode !== 'direct') {
+    try {
+      const solar = await fetchCoberturaCapacidadeSolar(edbCfg);
+      if (solar) {
+        const savedSolar = setCached(cacheKey, solar, 30 * 60 * 1000);
+        return {
+          ...savedSolar.data,
+          sourceUrl: `${edbCfg.baseUrl}/cobertura/capacidade`,
+          fetchedAt: savedSolar.fetchedAt,
+          cached: false,
+          dataSource: 'energy-data-br' as const,
+          fallbackUsed: false,
+        };
+      }
+    } catch {
+      // fallback ONS ao vivo abaixo
+    }
+  }
   const resp = await safeUpstreamFetch(ONS_CAPACIDADE_GERACAO_URL, {}, 25_000);
   if (!resp.ok) {
     throw new Error(`ONS CAPACIDADE_GERACAO HTTP ${resp.status}`);
@@ -547,6 +673,8 @@ async function fetchOnsSolarCapacityData() {
     sourceUrl: ONS_CAPACIDADE_GERACAO_URL,
     fetchedAt: saved.fetchedAt,
     cached: false,
+    dataSource: 'ons-live' as const,
+    fallbackUsed: edbCfg.mode !== 'direct',
   };
 }
 
@@ -1017,7 +1145,7 @@ async function executeMcpTool(name: string, rawArgs: Record<string, unknown>) {
   }
 }
 
-async function createApp() {
+export async function createApp(): Promise<ReturnType<typeof express>> {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -1048,6 +1176,7 @@ async function createApp() {
       allowedHosts: Array.from(ALLOWED_UPSTREAM_HOSTS),
       cache: dataCache.stats(),
       nominatimQueuePending: nominatimQueue.getPendingCount(),
+      energyDataBr: getEnergyDataBrConfig(),
       timestamp: new Date().toISOString(),
     });
   });
@@ -1896,6 +2025,42 @@ async function createApp() {
     }
   );
 
+  app.get('/api/energy-data-br/status', async (_req: Request, res: Response) => {
+    const status = await fetchEnergyDataBrStatus(getEnergyDataBrConfig());
+    res.status(status.ok ? 200 : 502).json(status);
+  });
+
+  app.get('/api/energy-data-br/carga-serie', async (req: Request, res: Response) => {
+    const area = String(req.query.area || 'S').toUpperCase();
+    if (!['S', 'N', 'NE', 'SIN', 'SECO'].includes(area)) {
+      sendError(res, 400, 'INVALID_QUERY', 'area deve ser S, N, NE, SIN ou SECO');
+      return;
+    }
+    try {
+      const data = await fetchCargaSerie(getEnergyDataBrConfig(), {
+        area: area === 'SECO' ? 'SIN' : area,
+        inicio: req.query.inicio ? String(req.query.inicio) : undefined,
+        fim: req.query.fim ? String(req.query.fim) : undefined,
+      });
+      res.json({ dataSource: 'energy-data-br', area, data });
+    } catch (err) {
+      sendError(res, 502, 'ENERGY_DATA_BR_UNAVAILABLE', err instanceof Error ? err.message : 'energy-data-br indisponível');
+    }
+  });
+
+  app.get('/api/energy-data-br/capacidade', async (_req: Request, res: Response) => {
+    try {
+      const solar = await fetchCoberturaCapacidadeSolar(getEnergyDataBrConfig());
+      if (!solar) {
+        sendError(res, 502, 'ENERGY_DATA_BR_EMPTY', 'Cobertura de capacidade vazia no energy-data-br');
+        return;
+      }
+      res.json({ dataSource: 'energy-data-br', ...solar });
+    } catch (err) {
+      sendError(res, 502, 'ENERGY_DATA_BR_UNAVAILABLE', err instanceof Error ? err.message : 'energy-data-br indisponível');
+    }
+  });
+
   // Explicit JSON 404 for unknown API paths
   app.use('/api', (_req: Request, res: Response) => {
     sendError(res, 404, 'API_ROUTE_NOT_FOUND', 'Rota /api não encontrada.');
@@ -1930,7 +2095,16 @@ async function createApp() {
     });
   }
 
-  const port = Number(process.env.PORT || 3000);
+  return app;
+}
+
+/**
+ * Sobe o servidor HTTP. Separado de createApp() para que os testes de
+ * integração importem o app sem abrir porta (RUN_SERVER=false) e o
+ * exercitem em porta efêmera via app.listen(0).
+ */
+export async function startServer(port = Number(process.env.PORT || 3000)) {
+  const app = await createApp();
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`OpenInfraMap ONS SIN server listening on http://localhost:${port}`);
   });
@@ -1944,9 +2118,12 @@ async function createApp() {
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));
+  return server;
 }
 
-createApp().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+if (process.env.RUN_SERVER !== 'false') {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}

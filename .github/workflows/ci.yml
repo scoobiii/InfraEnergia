@@ -22,6 +22,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Checkout energy-data-br (fixture/smoke com ETL real)
+        uses: actions/checkout@v4
+        with:
+          repository: scoobiii/energy-data-br
+          ref: feat/correcoes-e-cobertura-ons
+          path: .edb-checkout
+
       - name: Install system binaries and WebGL/runtime libraries
         run: |
           sudo apt-get update
@@ -107,3 +114,11 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             | jq -e '.jsonrpc == "2.0" and (.result.tools | length > 0)'
+
+      - name: Integration tests (deterministic + auth, fast gate)
+        run: npm run test:integration:fast
+
+      - name: Smoke test (energy-data-br real + fallback ONS live)
+        run: npm run test:smoke
+        env:
+          EDB_DIR: ${{ github.workspace }}/.edb-checkout
