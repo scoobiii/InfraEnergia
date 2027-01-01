@@ -59,7 +59,7 @@ interface ServerHealthStatus {
 }
 
 const NAV_ITEMS: ReadonlyArray<{ id: Exclude<SessionTabId, 'session'>; label: string }> = [
-  { id: 'map', label: 'Mapa SIN' },
+  { id: 'map', label: 'Mapa Global' },
   { id: 'tables', label: 'Equipamentos' },
   { id: 'energy', label: 'Carga & Hidro' },
   { id: 'apis', label: 'API Explorer' },
@@ -317,9 +317,13 @@ export default function App() {
         <button
           type="button"
           onClick={() => handleSelectTab('map')}
-          className="text-sm lg:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+          title="Infra — OpenInfraMap Global"
+          className="text-sm lg:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
         >
-          OpenInfraMap ONS SIN
+          <span>Infra</span>
+          <span className="text-[10px] font-medium text-sky-400/90 hidden sm:inline">
+            OpenInfraMap Global
+          </span>
         </button>
 
         <nav

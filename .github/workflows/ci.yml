@@ -79,8 +79,18 @@ jobs:
           curl --version | head -n 1
           jq --version
 
-      - name: Lint Firestore security rules
-        run: npx eslint firestore.rules
+      - name: Verify zero mandatory Firebase dependencies
+        run: |
+          if grep -rnIE "firebase/|firebase-applet-config|firestore\.rules" src/ server.ts Dockerfile; then
+            echo "Erro: referência residual ao Firebase encontrada!"
+            exit 1
+          fi
+          echo "OK: zero dependências Firebase."
+
+      - name: Verify adaptive Qwen installer plan (no external API)
+        run: |
+          chmod +x scripts/install-qwen-local.sh
+          bash scripts/install-qwen-local.sh --plan | jq -e '.environment == "ci-runner" and .quantization != null and .backend != "unsupported"'
 
       - name: TypeScript strict check
         run: npm run lint

@@ -32,6 +32,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { VoltageFilterId } from '../lib/sessionValidation';
 import {
+  GLOBAL_MAP_REGIONS,
+  OIM_BASEMAP_OPTIONS,
   OIM_CAMADAS_HEATMAPS,
   OIM_CAMADAS_INFRASTRUCTURE,
   OIM_CAMADAS_OVERLAYS,
@@ -39,6 +41,8 @@ import {
   buildAcVoltageFilter,
   buildOsmFeatureUrl,
   formatEthanolInspectorCard,
+  resolveActiveBasemap,
+  type BasemapId,
 } from '../lib/mapLayerControls';
 import { saveUserAsset } from '../lib/userSessionStore';
 import {
@@ -52,6 +56,8 @@ import {
   OIM_COLORS,
   OIM_LEGEND_GROUPS,
   OIM_VECTOR_SOURCES,
+  OSM_RASTER_URL,
+  SATELLITE_RASTER_URL,
 } from '../shared/oimLayersCatalog';
 import {
   SINMAPS_LAYERS,
@@ -114,8 +120,8 @@ interface SelectedFeature {
   properties: Record<string, unknown>;
 }
 
-const BRAZIL_CENTER: [number, number] = [-50.5, -14.5];
-const BRAZIL_ZOOM = 3.8;
+const BRAZIL_CENTER: [number, number] = [-46.0, -8.0];
+const BRAZIL_ZOOM = 2.6;
 const BASEMAP_STYLE =
   'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
 
@@ -238,6 +244,8 @@ const DEFAULT_LAYER_PREFS = {
   oimWater: false,
   oimOtherPipeline: false,
   oimBlackMarble: false,
+  basemapOsm: true,
+  basemapSatellite: false,
   oimLabels: true,
   oimBoundaries: true,
   oimOsmosePower: false,
@@ -399,16 +407,27 @@ export function SinMapView({
   const applyLayerState = useCallback(
     (map: MapLibreMap) => {
       if (!styleReadyRef.current) return;
+      const activeBasemap = resolveActiveBasemap(layerPrefs);
       try {
         map.setProjection({ type: layerPrefs.globeMode ? 'globe' : 'mercator' });
         if (layerPrefs.globeMode && typeof map.setSky === 'function') {
-          map.setSky({
-            'sky-color': '#081226',
-            'horizon-color': '#1d4ed8',
-            'fog-color': '#0b1930',
-            'sky-horizon-blend': 0.5,
-            'horizon-fog-blend': 0.4,
-          });
+          if (activeBasemap === 'osm' && !layerPrefs.oimBlackMarble) {
+            map.setSky({
+              'sky-color': '#60a5fa',
+              'horizon-color': '#dbeafe',
+              'fog-color': '#eff6ff',
+              'sky-horizon-blend': 0.55,
+              'horizon-fog-blend': 0.45,
+            });
+          } else {
+            map.setSky({
+              'sky-color': '#081226',
+              'horizon-color': '#1d4ed8',
+              'fog-color': '#0b1930',
+              'sky-horizon-blend': 0.5,
+              'horizon-fog-blend': 0.4,
+            });
+          }
         }
       } catch (err) {
         console.warn('[SinMapView] projection/sky fallback:', err);
@@ -455,8 +474,13 @@ export function SinMapView({
         layerPrefs.oimWater
       );
       safeSetVisibility(map, ['oim-other-pipeline-line'], layerPrefs.oimOtherPipeline);
+      safeSetVisibility(map, ['basemap-osm-layer'], activeBasemap === 'osm');
+      safeSetVisibility(map, ['basemap-satellite-layer'], activeBasemap === 'satellite');
       safeSetVisibility(map, ['oim-black-marble-layer'], layerPrefs.oimBlackMarble);
-      safeSetVisibility(map, baseLabelLayerIdsRef.current, layerPrefs.oimLabels);
+      // Daylight OSM raster already includes dark-ink labels; keep Carto light-ink labels for satellite/dark/night lights
+      const showVectorLabels =
+        layerPrefs.oimLabels && (activeBasemap !== 'osm' || layerPrefs.oimBlackMarble);
+      safeSetVisibility(map, baseLabelLayerIdsRef.current, showVectorLabels);
       safeSetVisibility(map, baseBoundaryLayerIdsRef.current, layerPrefs.oimBoundaries);
     },
     [layerPrefs, voltageFilter]
@@ -550,7 +574,45 @@ export function SinMapView({
       baseBoundaryLayerIdsRef.current = boundaryIds;
       const firstOverlayId = boundaryIds[0] ?? labelIds[0];
 
-      // NASA Black Marble 2024 raster (inserted below base labels/boundaries when available)
+      // Daylight OpenStreetMap raster basemap (default, non-mandatory night lights)
+      map.addSource('basemap-osm', {
+        type: 'raster',
+        tiles: [OSM_RASTER_URL],
+        tileSize: 256,
+        maxzoom: 19,
+        attribution: '© OpenStreetMap contributors',
+      });
+      map.addLayer(
+        {
+          id: 'basemap-osm-layer',
+          type: 'raster',
+          source: 'basemap-osm',
+          layout: { visibility: 'visible' },
+          paint: { 'raster-opacity': 1 },
+        },
+        firstOverlayId
+      );
+
+      // Global Satellite raster basemap (Esri World Imagery)
+      map.addSource('basemap-satellite', {
+        type: 'raster',
+        tiles: [SATELLITE_RASTER_URL],
+        tileSize: 256,
+        maxzoom: 18,
+        attribution: 'Esri, Maxar, Earthstar Geographics',
+      });
+      map.addLayer(
+        {
+          id: 'basemap-satellite-layer',
+          type: 'raster',
+          source: 'basemap-satellite',
+          layout: { visibility: 'none' },
+          paint: { 'raster-opacity': 1 },
+        },
+        firstOverlayId
+      );
+
+      // Optional NASA Black Marble 2024 night lights overlay (off by default, works over any basemap)
       map.addSource('oim-black-marble', {
         type: 'raster',
         tiles: [OIM_BLACK_MARBLE_URL],
@@ -564,7 +626,7 @@ export function SinMapView({
           type: 'raster',
           source: 'oim-black-marble',
           layout: { visibility: 'none' },
-          paint: { 'raster-opacity': 0.9 },
+          paint: { 'raster-opacity': 0.88 },
         },
         firstOverlayId
       );
@@ -1506,7 +1568,7 @@ export function SinMapView({
       {/* Top KPI Ribbon */}
       <div className="grid grid-cols-2 lg:grid-cols-4 border-b border-slate-800 bg-[#0d1320] shrink-0">
         <div className="px-4 py-2.5 border-r border-slate-800">
-          <div className="text-[11px] text-slate-400">Carga Instantânea SIN</div>
+          <div className="text-[11px] text-slate-400">Carga Instantânea (BR · SIN)</div>
           <div className="text-base font-bold font-mono tabular-nums text-white">
             {latestSin ? formatMw(latestSin.cargaTotal) : '—'}
           </div>
@@ -1515,7 +1577,7 @@ export function SinMapView({
           </div>
         </div>
         <div className="px-4 py-2.5 lg:border-r border-slate-800">
-          <div className="text-[11px] text-slate-400">Geração Total SIN</div>
+          <div className="text-[11px] text-slate-400">Geração Total (BR · SIN)</div>
           <div className="text-base font-bold font-mono tabular-nums text-white">
             {latestSin ? formatMw(latestSin.gerTotal) : '—'}
           </div>
@@ -1526,7 +1588,7 @@ export function SinMapView({
           </div>
         </div>
         <div className="px-4 py-2.5 border-r border-slate-800 border-t lg:border-t-0">
-          <div className="text-[11px] text-slate-400">EAR Ponderado SIN</div>
+          <div className="text-[11px] text-slate-400">EAR Ponderado (BR · SIN)</div>
           <div className="text-base font-bold font-mono tabular-nums text-sky-400">
             {weightedEarPct !== null ? formatPct(weightedEarPct) : '—'}
           </div>
@@ -1536,7 +1598,7 @@ export function SinMapView({
         </div>
         <div className="px-4 py-2.5 border-t lg:border-t-0 flex items-center justify-between gap-2">
           <div className="min-w-0">
-            <div className="text-[11px] text-slate-400">Ativos SINmaps (SINDAT)</div>
+            <div className="text-[11px] text-slate-400">Ativos SINmaps (BR)</div>
             <div className="text-base font-bold font-mono tabular-nums text-white">
               {totalSinAssets.toLocaleString('pt-BR')}
             </div>
@@ -1613,7 +1675,7 @@ export function SinMapView({
           <aside className="absolute top-3 left-3 z-20 w-[320px] max-h-[calc(100%-24px)] flex flex-col rounded-lg border border-slate-700/80 bg-[#0d1320]/95 backdrop-blur-md shadow-2xl overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between">
               <span className="text-xs font-semibold text-white">
-                OpenInfraMap Full + ONS SIN
+                Infra · OpenInfraMap Global
               </span>
               <button
                 type="button"
@@ -1731,9 +1793,63 @@ export function SinMapView({
                 </div>
               )}
 
-              {/* Voltage Filter */}
+              {/* Global Regions quick jump (other countries via OpenInfraMap) */}
               <div className="space-y-1.5">
-                <div className="text-[11px] text-slate-400">Filtro por Classe de Tensão (ONS)</div>
+                <div className="text-[11px] text-slate-400">Região (dados globais OpenInfraMap)</div>
+                <div className="grid grid-cols-5 gap-1">
+                  {GLOBAL_MAP_REGIONS.map((region) => (
+                    <button
+                      key={region.id}
+                      type="button"
+                      onClick={() => {
+                        mapRef.current?.flyTo({
+                          center: region.center,
+                          zoom: region.zoom,
+                          duration: 900,
+                        });
+                      }}
+                      className="px-1 py-1 text-[10px] rounded border border-slate-800 bg-slate-900/70 text-slate-300 hover:text-white hover:border-sky-500/70 transition-colors truncate"
+                    >
+                      {region.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* OpenInfraMap 6 global vector sources + optional night lights */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                <div className="text-[11px] font-semibold text-sky-300">
+                  OpenInfraMap Global (todos os países)
+                </div>
+                {(
+                  [
+                    ['oimPower', 'Energia Elétrica (linhas, SEs, usinas)'],
+                    ['oimSolar', 'Solar Fotovoltaica (Heatmap OSM)'],
+                    ['oimTelecom', 'Telecomunicações & Data Centers'],
+                    ['oimPetroleum', 'Petróleo, Gás, Combustível & H₂'],
+                    ['oimWater', 'Água, Esgoto & Reservatórios'],
+                    ['oimOtherPipeline', 'Outros dutos (O₂, CO₂, N₂, Cerveja)'],
+                    ['oimBlackMarble', 'Luzes noturnas (Black Marble, opcional)'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label
+                    key={key}
+                    className="flex items-center gap-2 cursor-pointer text-[11px] text-slate-200 hover:text-white"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={layerPrefs[key]}
+                      onChange={() => togglePref(key)}
+                      className="accent-sky-500"
+                    />
+                    <span className="truncate">{label}</span>
+                  </label>
+                ))}
+              </div>
+
+              {/* Voltage Filter */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                <div className="text-[11px] text-slate-400">Filtro por Classe de Tensão (BR · ONS)</div>
                 <div className="grid grid-cols-5 gap-1">
                   {VOLTAGE_FILTERS.map((f) => (
                     <button
@@ -1752,10 +1868,10 @@ export function SinMapView({
                 </div>
               </div>
 
-              {/* ONS SINmaps layers */}
+              {/* Brasil · ONS SINmaps regional layers */}
               <div className="space-y-1.5 pt-1 border-t border-slate-800">
                 <div className="text-[11px] font-semibold text-slate-300">
-                  ONS SINmaps (SINDAT ao vivo)
+                  Brasil · ONS SINmaps (regional ao vivo)
                 </div>
                 {SINMAPS_LAYERS.map((layer) => {
                   const prefKey = `ons${layer.id}` as 'ons0' | 'ons1' | 'ons2' | 'ons3';
@@ -1794,37 +1910,6 @@ export function SinMapView({
                     {reservoirsGeoJson ? reservoirsGeoJson.features.length : '—'}
                   </span>
                 </label>
-              </div>
-
-              {/* OpenInfraMap 6 vector sources + Black Marble */}
-              <div className="space-y-1.5 pt-2 border-t border-slate-800">
-                <div className="text-[11px] font-semibold text-slate-300">
-                  OpenInfraMap Ao Vivo (6 fontes + satélite)
-                </div>
-                {(
-                  [
-                    ['oimPower', 'Energia Elétrica (linhas, SEs, usinas)'],
-                    ['oimSolar', 'Solar Fotovoltaica (Heatmap OSM)'],
-                    ['oimTelecom', 'Telecomunicações & Data Centers'],
-                    ['oimPetroleum', 'Petróleo, Gás, Combustível & H₂'],
-                    ['oimWater', 'Água, Esgoto & Reservatórios'],
-                    ['oimOtherPipeline', 'Outros dutos (O₂, CO₂, N₂, Cerveja)'],
-                    ['oimBlackMarble', 'NASA Black Marble 2024'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <label
-                    key={key}
-                    className="flex items-center gap-2 cursor-pointer text-[11px] text-slate-200 hover:text-white"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={layerPrefs[key]}
-                      onChange={() => togglePref(key)}
-                      className="accent-sky-500"
-                    />
-                    <span className="truncate">{label}</span>
-                  </label>
-                ))}
               </div>
 
               {/* EtanolDutos (Logum / Transpetro / ANP / Infra S.A.) */}
@@ -2042,28 +2127,39 @@ export function SinMapView({
               {/* Plano de fundo */}
               <div className="space-y-1.5">
                 <div className="text-[11px] font-semibold text-slate-300">Plano de fundo</div>
-                <label className="flex items-center justify-between gap-2 cursor-pointer hover:text-white">
-                  <span>OpenStreetMap</span>
+                {OIM_BASEMAP_OPTIONS.map((opt) => {
+                  const active = resolveActiveBasemap(layerPrefs) === opt.id;
+                  const selectBasemap = (id: BasemapId) => {
+                    setLayerPrefs((prev) => ({
+                      ...prev,
+                      basemapOsm: id === 'osm',
+                      basemapSatellite: id === 'satellite',
+                    }));
+                  };
+                  return (
+                    <label
+                      key={opt.id}
+                      title={opt.description}
+                      className="flex items-center justify-between gap-2 cursor-pointer hover:text-white"
+                    >
+                      <span>{opt.label}</span>
+                      <input
+                        type="radio"
+                        name="oim-basemap"
+                        checked={active}
+                        onChange={() => selectBasemap(opt.id)}
+                        className="accent-sky-500 w-3.5 h-3.5"
+                      />
+                    </label>
+                  );
+                })}
+                <label className="flex items-center justify-between gap-2 cursor-pointer hover:text-white pt-1 mt-1 border-t border-slate-700/40">
+                  <span className="text-slate-300">Luzes noturnas (opcional)</span>
                   <input
-                    type="radio"
-                    name="oim-basemap"
-                    checked={!layerPrefs.oimBlackMarble}
-                    onChange={() =>
-                      setLayerPrefs((prev) => ({ ...prev, oimBlackMarble: false }))
-                    }
-                    className="accent-sky-500 w-3.5 h-3.5"
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-2 cursor-pointer hover:text-white">
-                  <span>Luzes noturnas</span>
-                  <input
-                    type="radio"
-                    name="oim-basemap"
+                    type="checkbox"
                     checked={layerPrefs.oimBlackMarble}
-                    onChange={() =>
-                      setLayerPrefs((prev) => ({ ...prev, oimBlackMarble: true }))
-                    }
-                    className="accent-sky-500 w-3.5 h-3.5"
+                    onChange={() => togglePref('oimBlackMarble')}
+                    className="accent-amber-400 w-3.5 h-3.5 rounded-sm"
                   />
                 </label>
               </div>

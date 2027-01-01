@@ -36,6 +36,12 @@ export interface OimImplementationGap {
   detail: string;
 }
 
+export const OSM_RASTER_URL =
+  'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+export const SATELLITE_RASTER_URL =
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+
 export const OIM_BLACK_MARBLE_URL =
   'https://openinframap.org/black-marble-2024/{z}/{x}/{y}.webp';
 
@@ -43,6 +49,9 @@ export const OIM_TYPEAHEAD_URL = 'https://openinframap.org/search/typeahead';
 
 export const ONS_CAPACIDADE_GERACAO_URL =
   'https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/capacidade-geracao/CAPACIDADE_GERACAO.csv';
+
+export const ONS_MODALIDADE_USINA_URL =
+  'https://ons-aws-prod-opendata.s3.amazonaws.com/dataset/modalidade_usina/MODALIDADE_USINA.csv';
 
 export const ANEEL_MMGD_ZIP_URL =
   'https://dadosabertos.aneel.gov.br/dataset/5e0fafd2-21b9-4d5b-b622-40438d40aba2/resource/b1bd71e7-d0ad-4214-9053-cbd58e9564a7/download/empreendimento-geracao-distribuida.zip';

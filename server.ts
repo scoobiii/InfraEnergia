@@ -1,9 +1,12 @@
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
 import { z } from 'zod';
 import {
@@ -12,6 +15,7 @@ import {
   OIM_TYPEAHEAD_URL,
   OIM_VECTOR_SOURCES,
   ONS_CAPACIDADE_GERACAO_URL,
+  ONS_MODALIDADE_USINA_URL,
 } from './src/shared/oimLayersCatalog.ts';
 import type { Feature, FeatureCollection, Point } from 'geojson';
 import {
@@ -37,6 +41,7 @@ import {
 } from './src/utils/onsParsers.ts';
 import {
   computeOnsSolarCapacity,
+  computeOnsUfvModalidadeReport,
   computeVucSummary,
   type VucCheckResult,
 } from './src/utils/vucValidator.ts';
@@ -91,6 +96,19 @@ import {
   getEnergyDataBrConfig,
   withFallback,
 } from './src/server/energyDataBrClient.ts';
+import {
+  classifyQwenEnvironment,
+  selectQwenInstallPlan,
+  type HostHardwareProfile,
+} from './src/shared/qwenRuntimePlanner.ts';
+import {
+  computeWireComparisonStats,
+  detectRuntimeEnvironmentLabel,
+  encodeCompactJsonWire,
+  encodeStv1Wire,
+  normalizeUsageFromUpstream,
+  type RuntimeResourceSnapshot,
+} from './src/shared/stv1Wire.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -685,6 +703,169 @@ async function fetchCargaData(codArea: 'SECO' | 'S' | 'NE' | 'N', days: number) 
   return { ...saved.data, fetchedAt: saved.fetchedAt, cached: false };
 }
 
+const execFileAsync = promisify(execFile);
+const LOCAL_QWEN_DIR = path.resolve(__dirname, '.local-qwen');
+const LOCAL_QWEN_BIN_DIR = path.join(LOCAL_QWEN_DIR, 'bin');
+const LOCAL_QWEN_MODEL_DIR = path.join(LOCAL_QWEN_DIR, 'models');
+const LOCAL_QWEN_INSTALL_SCRIPT = path.resolve(__dirname, 'scripts/install-qwen-local.sh');
+const LOCAL_QWEN_HOST = process.env.QWEN_HOST || '127.0.0.1';
+const LOCAL_QWEN_PORT = Math.max(1, Math.min(65535, Number(process.env.QWEN_PORT || '11435')));
+let startedLocalQwenByServer = false;
+
+function collectRuntimeResources(): RuntimeResourceSnapshot {
+  const totalMemMb = Math.round(os.totalmem() / (1024 * 1024));
+  const freeMemMb = Math.round(os.freemem() / (1024 * 1024));
+  const usedMemMb = Math.max(0, totalMemMb - freeMemMb);
+  const usedMemPct = totalMemMb > 0 ? Number(((usedMemMb / totalMemMb) * 100).toFixed(1)) : 0;
+  const mem = process.memoryUsage();
+  const load = os.loadavg();
+  const envInfo = detectRuntimeEnvironmentLabel(process.env);
+  return {
+    platform: os.platform(),
+    arch: os.arch(),
+    nodeVersion: process.version,
+    cpuCount: os.cpus().length,
+    loadAvg1m: Number((load[0] ?? 0).toFixed(2)),
+    loadAvg5m: Number((load[1] ?? 0).toFixed(2)),
+    loadAvg15m: Number((load[2] ?? 0).toFixed(2)),
+    totalMemMb,
+    freeMemMb,
+    usedMemMb,
+    usedMemPct,
+    processRssMb: Math.round(mem.rss / (1024 * 1024)),
+    processHeapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+    uptimeSec: Math.round(process.uptime()),
+    detectedEnv: envInfo.detectedEnv,
+    runtimeLabel: envInfo.runtimeLabel,
+  };
+}
+
+function readLinuxCpuFlags(): string[] {
+  try {
+    if (os.platform() !== 'linux') return [];
+    const cpuinfo = fs.readFileSync('/proc/cpuinfo', 'utf8');
+    const line = cpuinfo.split('\n').find((l) => l.startsWith('flags'));
+    if (!line) return [];
+    const tokens = line.split(':')[1]?.trim().split(/\s+/) ?? [];
+    return tokens.filter((t) => ['avx512f', 'avx2', 'avx', 'sse4_2'].includes(t));
+  } catch {
+    return [];
+  }
+}
+
+function readLinuxAvailableRamMb(): number {
+  try {
+    if (os.platform() === 'linux') {
+      const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+      const m = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB$/m);
+      if (m) return Math.round(Number(m[1]) / 1024);
+    }
+  } catch {
+    // fallback below
+  }
+  return Math.round(os.freemem() / (1024 * 1024));
+}
+
+function readFreeDiskMb(): number {
+  try {
+    const stat = fs.statfsSync(__dirname);
+    return Math.round((Number(stat.bavail) * Number(stat.bsize)) / (1024 * 1024));
+  } catch {
+    return 0;
+  }
+}
+
+function findLocalQwenBinary(): string | null {
+  const direct = path.join(LOCAL_QWEN_BIN_DIR, 'llama-server');
+  try {
+    if (fs.existsSync(direct) && (fs.statSync(direct).mode & 0o111) !== 0) {
+      return direct;
+    }
+    if (!fs.existsSync(LOCAL_QWEN_BIN_DIR)) return null;
+    for (const entry of fs.readdirSync(LOCAL_QWEN_BIN_DIR, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        const candidate = path.join(LOCAL_QWEN_BIN_DIR, entry.name, 'llama-server');
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function findInstalledQwenModel(preferredFilename: string | null): {
+  filename: string;
+  fullPath: string;
+  quantization: string;
+} | null {
+  try {
+    if (preferredFilename) {
+      const preferredPath = path.join(LOCAL_QWEN_MODEL_DIR, preferredFilename);
+      if (fs.existsSync(preferredPath) && fs.statSync(preferredPath).size > 1_000_000) {
+        const match = preferredFilename.match(/instruct-(q\d+_[a-z0-9_]+)\.gguf$/i);
+        return {
+          filename: preferredFilename,
+          fullPath: preferredPath,
+          quantization: match ? match[1].toUpperCase() : 'GGUF',
+        };
+      }
+    }
+    if (!fs.existsSync(LOCAL_QWEN_MODEL_DIR)) return null;
+    const files = fs
+      .readdirSync(LOCAL_QWEN_MODEL_DIR)
+      .filter((name) => name.endsWith('.gguf') && !name.endsWith('.part'))
+      .sort();
+    for (const filename of files) {
+      const fullPath = path.join(LOCAL_QWEN_MODEL_DIR, filename);
+      if (fs.statSync(fullPath).size > 1_000_000) {
+        const match = filename.match(/instruct-(q\d+_[a-z0-9_]+)\.gguf$/i);
+        return {
+          filename,
+          fullPath,
+          quantization: match ? match[1].toUpperCase() : 'GGUF',
+        };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function getLocalQwenStatusSnapshot() {
+  const profile: HostHardwareProfile = {
+    os: os.platform() === 'darwin' ? 'Darwin' : os.platform() === 'linux' ? 'Linux' : os.platform(),
+    arch: os.arch() === 'x64' ? 'x86_64' : os.arch(),
+    cpus: os.cpus().length,
+    totalRamMb: Math.round(os.totalmem() / (1024 * 1024)),
+    availableRamMb: readLinuxAvailableRamMb(),
+    freeDiskMb: readFreeDiskMb(),
+    cpuFlags: readLinuxCpuFlags(),
+    hasNvidiaGpu: fs.existsSync('/dev/nvidiactl'),
+    hasVulkan: fs.existsSync('/usr/lib/x86_64-linux-gnu/libvulkan.so.1'),
+    environment: classifyQwenEnvironment(process.env),
+  };
+  const plan = selectQwenInstallPlan(profile, { host: LOCAL_QWEN_HOST, port: LOCAL_QWEN_PORT });
+  const binaryPath = findLocalQwenBinary();
+  const installedModel = findInstalledQwenModel(plan.modelFilename);
+  const effectivePlan = installedModel
+    ? {
+        ...plan,
+        modelFilename: installedModel.filename,
+        quantization: (installedModel.quantization as typeof plan.quantization) ?? plan.quantization,
+      }
+    : plan;
+  return {
+    profile,
+    plan: effectivePlan,
+    binaryInstalled: Boolean(binaryPath),
+    binaryPath: binaryPath ? path.relative(__dirname, binaryPath) : null,
+    modelInstalled: Boolean(installedModel),
+    modelPath: installedModel ? path.relative(__dirname, installedModel.fullPath) : null,
+  };
+}
+
 function getQwenConfig() {
   const apiUrl = (process.env.QWEN_API_URL || '').trim().replace(/\/+$/, '');
   const model = (process.env.QWEN_MODEL || 'Qwen/Qwen2.5-Coder-0.5B-Instruct').trim();
@@ -696,7 +877,39 @@ function getQwenConfig() {
     apiUrl,
     model,
     apiKey,
+    source: apiUrl && validation.ok ? ('env' as const) : ('none' as const),
   };
+}
+
+async function resolveActiveQwenConfig() {
+  const envCfg = getQwenConfig();
+  if (envCfg.configured || envCfg.invalidReason) {
+    return envCfg;
+  }
+  const localUrl = `http://${LOCAL_QWEN_HOST}:${LOCAL_QWEN_PORT}`;
+  try {
+    const healthResp = await fetch(`${localUrl}/health`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(700),
+    });
+    const contentType = (healthResp.headers.get('content-type') || '').toLowerCase();
+    if (healthResp.ok && contentType.includes('application/json')) {
+      const payload = (await healthResp.json()) as { status?: unknown };
+      if (payload && payload.status === 'ok') {
+        return {
+          configured: true,
+          invalidReason: null,
+          apiUrl: `${localUrl}/v1`,
+          model: envCfg.model,
+          apiKey: '',
+          source: 'local-binary' as const,
+        };
+      }
+    }
+  } catch {
+    // local llama-server not running — stay explicitly unconfigured
+  }
+  return envCfg;
 }
 
 function canonicalSha256(value: unknown): string {
@@ -756,6 +969,32 @@ async function fetchOnsSolarCapacityData() {
     cached: false,
     dataSource: 'ons-live' as const,
     fallbackUsed: edbCfg.mode !== 'direct',
+  };
+}
+
+async function fetchOnsUfvModalidadeData() {
+  const cacheKey = 'ons_ufv_modalidades_v1';
+  const hit = getCached<ReturnType<typeof computeOnsUfvModalidadeReport>>(cacheKey);
+  if (hit) {
+    return {
+      ...hit.data,
+      sourceUrl: ONS_MODALIDADE_USINA_URL,
+      fetchedAt: hit.fetchedAt,
+      cached: true,
+    };
+  }
+  const resp = await safeUpstreamFetch(ONS_MODALIDADE_USINA_URL, {}, 25_000);
+  if (!resp.ok) {
+    throw new Error(`ONS MODALIDADE_USINA HTTP ${resp.status}`);
+  }
+  const csv = await resp.text();
+  const report = computeOnsUfvModalidadeReport(csv);
+  const saved = setCached(cacheKey, report, 30 * 60 * 1000);
+  return {
+    ...saved.data,
+    sourceUrl: ONS_MODALIDADE_USINA_URL,
+    fetchedAt: saved.fetchedAt,
+    cached: false,
   };
 }
 
@@ -1655,6 +1894,20 @@ export async function createApp(): Promise<ReturnType<typeof express>> {
     }
   });
 
+  app.get('/api/ons/ufv-modalidades', async (_req: Request, res: Response) => {
+    try {
+      const data = await fetchOnsUfvModalidadeData();
+      res.json(data);
+    } catch (err) {
+      sendError(
+        res,
+        502,
+        'ONS_UFV_MODALIDADE_FAILED',
+        err instanceof Error ? err.message : 'Erro ao consultar modalidades UFV (D/NONS) no ONS'
+      );
+    }
+  });
+
   app.get('/api/aneel/mmgd-status', async (_req: Request, res: Response) => {
     const result = await probeAneelMmgd();
     res.status(result.ok ? 200 : result.status).json(result);
@@ -1765,20 +2018,137 @@ export async function createApp(): Promise<ReturnType<typeof express>> {
     }
   );
 
-  app.get('/api/assistant/status', (_req: Request, res: Response) => {
-    const qwen = getQwenConfig();
+  app.get('/api/assistant/install-plan', (_req: Request, res: Response) => {
+    const snap = getLocalQwenStatusSnapshot();
+    res.json({
+      ...snap,
+      commands: {
+        plan: 'npm run qwen:plan',
+        install: 'npm run qwen:install',
+        start: 'npm run qwen:start',
+        status: 'npm run qwen:status',
+        stop: 'npm run qwen:stop',
+      },
+    });
+  });
+
+  app.post(
+    '/api/assistant/local/start',
+    createRateLimitMiddleware(heavyLimiter, 'qwen_local_start'),
+    optionalOrRequiredAuth,
+    async (_req: Request, res: Response) => {
+      const snap = getLocalQwenStatusSnapshot();
+      if (!snap.binaryInstalled || !snap.modelInstalled) {
+        sendError(
+          res,
+          400,
+          'LOCAL_QWEN_NOT_INSTALLED',
+          'Binário llama-server ou modelo GGUF ainda não instalados. Execute `npm run qwen:install` no servidor.'
+        );
+        return;
+      }
+      try {
+        await execFileAsync('bash', [LOCAL_QWEN_INSTALL_SCRIPT, '--start'], {
+          cwd: __dirname,
+          timeout: 65_000,
+        });
+        startedLocalQwenByServer = true;
+        res.json({
+          ok: true,
+          endpoint: `http://${LOCAL_QWEN_HOST}:${LOCAL_QWEN_PORT}/v1`,
+          model: snap.plan.modelFilename,
+          backend: snap.plan.backend,
+          quantization: snap.plan.quantization,
+        });
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          'LOCAL_QWEN_START_FAILED',
+          err instanceof Error ? err.message : 'Falha ao iniciar llama-server local.'
+        );
+      }
+    }
+  );
+
+  app.get('/api/assistant/status', async (req: Request, res: Response) => {
+    const qwen = await resolveActiveQwenConfig();
+    const resources = collectRuntimeResources();
+    const localSnap = getLocalQwenStatusSnapshot();
+    const shouldProbe = req.query.probe === '1' || req.query.probe === 'true';
+
+    let endpointHost: string | null = null;
+    if (qwen.configured && qwen.apiUrl) {
+      try {
+        endpointHost = new URL(qwen.apiUrl).host;
+      } catch {
+        endpointHost = qwen.apiUrl;
+      }
+    }
+
+    let reachable: boolean | null = qwen.source === 'local-binary' ? true : null;
+    let probeLatencyMs: number | null = null;
+    let probeError: string | null = null;
+    let availableModels: string[] = [];
+
+    if (shouldProbe && qwen.configured) {
+      const t0 = performance.now();
+      try {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (qwen.apiKey) headers.Authorization = `Bearer ${qwen.apiKey}`;
+        const probeResp = await fetch(`${qwen.apiUrl}/models`, {
+          headers,
+          signal: AbortSignal.timeout(5_000),
+        });
+        probeLatencyMs = Math.round(performance.now() - t0);
+        if (probeResp.ok) {
+          const pj = (await probeResp.json()) as { data?: Array<{ id?: string }> };
+          availableModels = (pj.data ?? []).map((m) => String(m.id ?? '')).filter(Boolean);
+          reachable = true;
+        } else {
+          reachable = false;
+          probeError = `HTTP ${probeResp.status}`;
+        }
+      } catch (err) {
+        probeLatencyMs = Math.round(performance.now() - t0);
+        reachable = false;
+        probeError = err instanceof Error ? err.message : 'Falha de conexão';
+      }
+    }
+
     res.json({
       configured: qwen.configured,
+      source: qwen.source,
+      reachable,
+      probeLatencyMs,
+      probeError,
+      availableModels,
+      endpointHost,
       model: qwen.model,
       mcpEndpoint: '/api/mcp',
       protocol: 'JSON-RPC 2.0',
+      wireProtocol: 'STv1',
       toolCount: MCP_GRID_TOOLS.length,
+      resources,
+      localInstall: {
+        binaryInstalled: localSnap.binaryInstalled,
+        modelInstalled: localSnap.modelInstalled,
+        backend: localSnap.plan.backend,
+        quantization: localSnap.plan.quantization,
+        modelFile: localSnap.plan.modelFilename,
+        threads: localSnap.plan.threads,
+        contextSize: localSnap.plan.contextSize,
+      },
       errorCode: qwen.configured ? null : 'QWEN_UPSTREAM_UNAVAILABLE',
       hint: qwen.configured
-        ? 'Endpoint OpenAI-compatible configurado no servidor.'
+        ? qwen.source === 'local-binary'
+          ? `llama-server local ativo em ${endpointHost} (sem API externa).`
+          : 'Endpoint OpenAI-compatible configurado no servidor.'
         : qwen.invalidReason
           ? `QWEN_API_URL rejeitada: ${qwen.invalidReason}`
-          : 'Defina QWEN_API_URL (ex.: http://localhost:8080/v1) e QWEN_MODEL no ambiente do servidor, ou execute harness/openinframap_mcp_bridge.py localmente.',
+          : localSnap.binaryInstalled && localSnap.modelInstalled
+            ? 'Binário llama-server e modelo GGUF já instalados localmente. Clique em "Iniciar Qwen Local" ou execute `npm run qwen:start`.'
+            : 'Execute `npm run qwen:install && npm run qwen:start` (sem API externa) ou defina QWEN_API_URL no servidor.',
     });
   });
 
@@ -1798,84 +2168,216 @@ export async function createApp(): Promise<ReturnType<typeof express>> {
         return;
       }
 
-      const qwen = getQwenConfig();
+      const qwen = await resolveActiveQwenConfig();
+      const wireFormat = parsed.data.wireFormat ?? 'stv1';
       if (!qwen.configured) {
         res.status(503).json({
           ok: false,
           code: 'QWEN_UPSTREAM_UNAVAILABLE',
           model: parsed.data.model ?? qwen.model,
+          resources: collectRuntimeResources(),
           error:
             qwen.invalidReason ??
-            'Servidor Qwen2.5-Coder (OpenAI-compatible) não configurado. Defina QWEN_API_URL no servidor ou execute o bridge Python harness/openinframap_mcp_bridge.py localmente. Nenhuma resposta é simulada.',
+            'Servidor Qwen2.5-Coder (OpenAI-compatible) não está em execução. Inicie o binário local (`npm run qwen:install && npm run qwen:start`) ou defina QWEN_API_URL. Nenhuma resposta é simulada.',
         });
         return;
       }
 
+      const startedAt = performance.now();
+      const target = `${qwen.apiUrl}/chat/completions`;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      };
+      if (qwen.apiKey) {
+        headers.Authorization = `Bearer ${qwen.apiKey}`;
+      }
+
+      const executedTools: Array<{
+        name: string;
+        arguments: Record<string, unknown>;
+        stv1Wire: string;
+        compactJson: string;
+        latencyMs: number;
+        ok: boolean;
+        error?: string;
+      }> = [];
+
+      const modelId = parsed.data.model ?? qwen.model;
+      const conversation: Array<Record<string, unknown>> = [
+        {
+          role: 'system',
+          content:
+            parsed.data.systemContext ||
+            'Você é o assistente técnico do OpenInfraMap ONS SIN. Responda de forma objetiva em português do Brasil sem inventar números. Use as ferramentas MCP quando precisar de dados reais.',
+        },
+        ...parsed.data.history.map((h) => ({ role: h.role, content: h.content })),
+        { role: 'user', content: parsed.data.prompt },
+      ];
+
+      const wireCandidateStv1 = encodeStv1Wire('qwen_chat', { prompt: parsed.data.prompt.slice(0, 120) });
+      const wireCandidateJson = encodeCompactJsonWire('tools/call', {
+        name: 'qwen_chat',
+        arguments: { prompt: parsed.data.prompt.slice(0, 120) },
+      });
+      const wireStats = computeWireComparisonStats(wireCandidateStv1, wireCandidateJson);
+
       try {
-        const target = `${qwen.apiUrl}/chat/completions`;
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        };
-        if (qwen.apiKey) {
-          headers.Authorization = `Bearer ${qwen.apiKey}`;
-        }
-        const bodyPayload: Record<string, unknown> = {
-          model: parsed.data.model ?? qwen.model,
-          temperature: 0.1,
-          messages: [
-            {
-              role: 'system',
-              content:
-                parsed.data.systemContext ||
-                'Você é o assistente técnico do OpenInfraMap ONS SIN. Responda em português do Brasil sem inventar números.',
-            },
-            { role: 'user', content: parsed.data.prompt },
-          ],
-        };
-        if (parsed.data.useMcpTools) {
-          bodyPayload.tools = MCP_GRID_TOOLS.map((t) => ({
-            type: 'function',
-            function: {
-              name: t.name,
-              description: t.description,
-              parameters: t.inputSchema,
-            },
-          }));
+        let totalPrompt = 0;
+        let totalCompletion = 0;
+        let hasMeasuredTokens = false;
+        let replyText = '';
+
+        for (let round = 0; round < 3; round += 1) {
+          const bodyPayload: Record<string, unknown> = {
+            model: modelId,
+            temperature: 0.1,
+            messages: conversation,
+          };
+          if (parsed.data.useMcpTools && round < 2) {
+            bodyPayload.tools = MCP_GRID_TOOLS.map((t) => ({
+              type: 'function',
+              function: {
+                name: t.name,
+                description: t.description,
+                parameters: t.inputSchema,
+              },
+            }));
+          }
+
+          const resp = await fetch(target, {
+            method: 'POST',
+            headers,
+            redirect: 'manual',
+            body: JSON.stringify(bodyPayload),
+            signal: AbortSignal.timeout(90_000),
+          });
+          if (!resp.ok) {
+            const text = await resp.text();
+            res.status(502).json({
+              ok: false,
+              code: 'QWEN_UPSTREAM_ERROR',
+              status: resp.status,
+              latencyMs: Math.round(performance.now() - startedAt),
+              resources: collectRuntimeResources(),
+              error: `Upstream Qwen respondeu HTTP ${resp.status}: ${text.slice(0, 300)}`,
+            });
+            return;
+          }
+
+          const json = (await resp.json()) as {
+            model?: string;
+            usage?: Record<string, unknown>;
+            choices?: Array<{
+              message?: {
+                role?: string;
+                content?: string | null;
+                tool_calls?: Array<{
+                  id?: string;
+                  type?: string;
+                  function?: { name?: string; arguments?: string };
+                }>;
+              };
+            }>;
+          };
+
+          const u = normalizeUsageFromUpstream(json.usage);
+          if (u.totalTokens !== null) {
+            hasMeasuredTokens = true;
+            totalPrompt += u.promptTokens ?? 0;
+            totalCompletion += u.completionTokens ?? 0;
+          }
+
+          const msg = json.choices?.[0]?.message;
+          const tcs = msg?.tool_calls ?? [];
+          if (!parsed.data.useMcpTools || tcs.length === 0 || round === 2) {
+            replyText = msg?.content ?? '';
+            break;
+          }
+
+          conversation.push({
+            role: 'assistant',
+            content: msg?.content ?? null,
+            tool_calls: tcs,
+          });
+
+          for (const tc of tcs.slice(0, 3)) {
+            const fnName = tc.function?.name ?? 'unknown';
+            let fnArgs: Record<string, unknown> = {};
+            try {
+              const rawArgs = JSON.parse(tc.function?.arguments || '{}') as unknown;
+              if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+                fnArgs = rawArgs as Record<string, unknown>;
+              }
+            } catch {
+              fnArgs = {};
+            }
+            const t0 = performance.now();
+            const stv1 = encodeStv1Wire(fnName, fnArgs);
+            const compact = encodeCompactJsonWire('tools/call', { name: fnName, arguments: fnArgs });
+            try {
+              const result = await executeMcpTool(fnName, fnArgs);
+              executedTools.push({
+                name: fnName,
+                arguments: fnArgs,
+                stv1Wire: stv1,
+                compactJson: compact,
+                latencyMs: Math.round(performance.now() - t0),
+                ok: true,
+              });
+              conversation.push({
+                role: 'tool',
+                tool_call_id: tc.id ?? `call_${Date.now()}`,
+                content: JSON.stringify(result).slice(0, 3500),
+              });
+            } catch (toolErr) {
+              const errMsg = toolErr instanceof Error ? toolErr.message : 'Erro ao executar tool MCP';
+              executedTools.push({
+                name: fnName,
+                arguments: fnArgs,
+                stv1Wire: stv1,
+                compactJson: compact,
+                latencyMs: Math.round(performance.now() - t0),
+                ok: false,
+                error: errMsg,
+              });
+              conversation.push({
+                role: 'tool',
+                tool_call_id: tc.id ?? `call_${Date.now()}`,
+                content: JSON.stringify({ error: errMsg }),
+              });
+            }
+          }
         }
 
-        const resp = await fetch(target, {
-          method: 'POST',
-          headers,
-          redirect: 'manual',
-          body: JSON.stringify(bodyPayload),
-          signal: AbortSignal.timeout(45_000),
-        });
-        if (!resp.ok) {
-          const text = await resp.text();
-          res.status(502).json({
-            ok: false,
-            code: 'QWEN_UPSTREAM_ERROR',
-            status: resp.status,
-            error: `Upstream Qwen respondeu HTTP ${resp.status}: ${text.slice(0, 300)}`,
-          });
-          return;
-        }
-        const json = (await resp.json()) as {
-          model?: string;
-          choices?: Array<{ message?: { content?: string; tool_calls?: unknown[] } }>;
-        };
-        const message = json.choices?.[0]?.message;
+        const primaryTool = executedTools[0];
+        const finalStv1 = primaryTool?.stv1Wire ?? wireCandidateStv1;
+        const finalJson = primaryTool?.compactJson ?? wireCandidateJson;
+
         res.json({
           ok: true,
-          model: json.model ?? parsed.data.model ?? qwen.model,
-          reply: message?.content ?? '',
-          toolCalls: message?.tool_calls ?? [],
+          source: qwen.source,
+          model: modelId,
+          reply: replyText,
+          wireFormat,
+          wirePayload: wireFormat === 'stv1' ? finalStv1 : finalJson,
+          wireStats: computeWireComparisonStats(finalStv1, finalJson) ?? wireStats,
+          latencyMs: Math.round(performance.now() - startedAt),
+          usage: {
+            promptTokens: hasMeasuredTokens ? totalPrompt : null,
+            completionTokens: hasMeasuredTokens ? totalCompletion : null,
+            totalTokens: hasMeasuredTokens ? totalPrompt + totalCompletion : null,
+            estimated: false,
+          },
+          resources: collectRuntimeResources(),
+          toolCalls: executedTools,
         });
       } catch (err) {
         res.status(503).json({
           ok: false,
           code: 'QWEN_UPSTREAM_UNAVAILABLE',
+          latencyMs: Math.round(performance.now() - startedAt),
+          resources: collectRuntimeResources(),
           error:
             err instanceof Error
               ? `Falha ao conectar no servidor Qwen: ${err.message}`
@@ -2461,10 +2963,21 @@ export async function startServer(port = Number(process.env.PORT || 3000)) {
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, shutting down gracefully...`);
+    const cleanup = async () => {
+      if (startedLocalQwenByServer) {
+        try {
+          await execFileAsync('bash', [LOCAL_QWEN_INSTALL_SCRIPT, '--stop'], {
+            cwd: __dirname,
+            timeout: 5_000,
+          });
+        } catch {
+          // best-effort stop on shutdown
+        }
+      }
+      await getAppDatabase().close();
+    };
     server.close(() => {
-      void getAppDatabase()
-        .close()
-        .finally(() => process.exit(0));
+      void cleanup().finally(() => process.exit(0));
     });
     setTimeout(() => process.exit(1), 8_000).unref();
   };

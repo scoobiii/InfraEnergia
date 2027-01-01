@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  GLOBAL_MAP_REGIONS,
+  OIM_BASEMAP_OPTIONS,
   OIM_CAMADAS_HEATMAPS,
   OIM_CAMADAS_INFRASTRUCTURE,
   OIM_CAMADAS_OVERLAYS,
@@ -8,6 +10,7 @@ import {
   buildAcVoltageFilter,
   buildOsmFeatureUrl,
   formatEthanolInspectorCard,
+  resolveActiveBasemap,
   toggleRightDrawer,
 } from './mapLayerControls';
 
@@ -126,4 +129,19 @@ test('formatEthanolInspectorCard formats pipelines, terminals, and plants with a
   });
   assert.equal(plantMin.title, 'Usina de Etanol');
   assert.equal(plantMin.subtitle, 'GO');
+});
+
+test('resolveActiveBasemap defaults to daylight osm and switches cleanly between satellite and dark', () => {
+  assert.equal(resolveActiveBasemap({}), 'osm');
+  assert.equal(resolveActiveBasemap({ basemapOsm: true, basemapSatellite: false }), 'osm');
+  assert.equal(resolveActiveBasemap({ basemapOsm: false, basemapSatellite: true }), 'satellite');
+  assert.equal(resolveActiveBasemap({ basemapOsm: true, basemapSatellite: true }), 'satellite');
+  assert.equal(resolveActiveBasemap({ basemapOsm: false, basemapSatellite: false }), 'dark');
+  assert.deepEqual(
+    OIM_BASEMAP_OPTIONS.map((o) => o.id),
+    ['osm', 'satellite', 'dark']
+  );
+  assert.ok(GLOBAL_MAP_REGIONS.some((r) => r.id === 'world'));
+  assert.ok(GLOBAL_MAP_REGIONS.some((r) => r.id === 'europe'));
+  assert.ok(GLOBAL_MAP_REGIONS.some((r) => r.id === 'brazil'));
 });

@@ -49,12 +49,58 @@ export interface OnsSolarSubsystemStat {
   mw: number;
 }
 
+export type UfvDispatchClass = 'UFV (D)' | 'UFV (NONS)';
+
+export interface OnsUfvModalidadeStat {
+  modalidade: string;
+  dispatchClass: UfvDispatchClass;
+  units: number;
+  mw: number;
+  withIdOns?: number;
+}
+
+export interface OnsUfvNonDispatchablePlant {
+  nome: string;
+  ceg: string;
+  modalidade: string;
+  uf: string;
+  potenciaMw: number;
+  pontoConexao: string;
+  statusAneel: string;
+  hasIdOns: boolean;
+}
+
+export interface OnsUfvModalidadeReport {
+  totalUfvPlants: number;
+  activeUfvPlants: number;
+  dispatchable: {
+    code: 'UFV (D)';
+    label: string;
+    plants: number;
+    mw: number;
+    withIdOns: number;
+  };
+  nonDispatchable: {
+    code: 'UFV (NONS)';
+    label: string;
+    plants: number;
+    mw: number;
+    withIdOns: number;
+    withoutIdOns: number;
+  };
+  byModalidade: OnsUfvModalidadeStat[];
+  nonDispatchableByState: OnsSolarStateStat[];
+  nonDispatchableSamples: OnsUfvNonDispatchablePlant[];
+}
+
 export interface OnsSolarSamplePlant {
   nome: string;
   uf: string;
   subsistema: string;
   potenciaMw: number;
   municipio: string;
+  modalidade?: string;
+  dispatchClass?: UfvDispatchClass;
 }
 
 export interface OnsSolarCapacityReport {
@@ -64,6 +110,7 @@ export interface OnsSolarCapacityReport {
   ufvMw: number;
   byState: OnsSolarStateStat[];
   bySubsystem: OnsSolarSubsystemStat[];
+  ufvByModalidade?: OnsUfvModalidadeStat[];
   samplePlants: OnsSolarSamplePlant[];
 }
 
@@ -112,6 +159,7 @@ export function computeOnsSolarCapacity(csvText: string): OnsSolarCapacityReport
 
   const stateMap = new Map<string, { units: number; mw: number }>();
   const subsystemMap = new Map<string, { units: number; mw: number }>();
+  const modalidadeMap = new Map<string, { dispatchClass: UfvDispatchClass; units: number; mw: number }>();
   const samplePlants: OnsSolarSamplePlant[] = [];
 
   for (const row of rows) {
@@ -157,6 +205,13 @@ export function computeOnsSolarCapacity(csvText: string): OnsSolarCapacityReport
     sb.mw += safeMw;
     subsystemMap.set(sub, sb);
 
+    const modalidade = (row.nom_modalidadeoperacao ?? '').trim().toUpperCase() || 'N/D';
+    const dispatchClass: UfvDispatchClass = modalidade.includes('TIPO III') ? 'UFV (NONS)' : 'UFV (D)';
+    const md = modalidadeMap.get(modalidade) ?? { dispatchClass, units: 0, mw: 0 };
+    md.units += 1;
+    md.mw += safeMw;
+    modalidadeMap.set(modalidade, md);
+
     if (samplePlants.length < 12) {
       samplePlants.push({
         nome: (row.nom_usina ?? row.nom_unidadegeradora ?? 'UFV').trim(),
@@ -164,6 +219,8 @@ export function computeOnsSolarCapacity(csvText: string): OnsSolarCapacityReport
         subsistema: sub,
         potenciaMw: round1(safeMw),
         municipio: (row.nom_municipio ?? '').trim(),
+        modalidade,
+        dispatchClass,
       });
     }
   }
@@ -179,7 +236,124 @@ export function computeOnsSolarCapacity(csvText: string): OnsSolarCapacityReport
     bySubsystem: Array.from(subsystemMap.entries())
       .map(([subsystem, v]) => ({ subsystem, units: v.units, mw: round1(v.mw) }))
       .sort((a, b) => b.mw - a.mw),
+    ufvByModalidade: Array.from(modalidadeMap.entries())
+      .map(([modalidade, v]) => ({
+        modalidade,
+        dispatchClass: v.dispatchClass,
+        units: v.units,
+        mw: round1(v.mw),
+      }))
+      .sort((a, b) => b.mw - a.mw),
     samplePlants,
+  };
+}
+
+/**
+ * Classifies ONS Submodule 7.2 operation modalities from MODALIDADE_USINA.csv into:
+ * - UFV (D): Tipo I, II-A, II-B, II-C (dispatchable / centrally programmed by ONS)
+ * - UFV (NONS): Tipo III and Tipo III (EM DIT) (non-dispatchable / non-supervised by ONS)
+ */
+export function computeOnsUfvModalidadeReport(csvText: string): OnsUfvModalidadeReport {
+  const rows = parseSemicolonCsv(csvText);
+  let totalUfvPlants = 0;
+  let activeUfvPlants = 0;
+  let dispPlants = 0;
+  let dispMw = 0;
+  let dispWithOns = 0;
+  let nonsPlants = 0;
+  let nonsMw = 0;
+  let nonsWithOns = 0;
+
+  const modMap = new Map<
+    string,
+    { dispatchClass: UfvDispatchClass; units: number; mw: number; withIdOns: number }
+  >();
+  const nonsStateMap = new Map<string, { units: number; mw: number }>();
+  const nonDispatchableSamples: OnsUfvNonDispatchablePlant[] = [];
+
+  for (const row of rows) {
+    const ceg = (row.ceg ?? '').trim().toUpperCase();
+    if (!ceg.startsWith('UFV')) continue;
+
+    totalUfvPlants += 1;
+    const statusAneel = (row.sts_aneel ?? '').trim().toUpperCase();
+    if (statusAneel && statusAneel !== 'A') continue;
+
+    const pot = parsePtNumber(row.val_potenciaautorizada);
+    const safeMw = Number.isFinite(pot) && pot > 0 ? pot : 0;
+    const modalidade = (row.nom_modalidadeoperacao ?? '').trim().toUpperCase() || 'N/D';
+    const isNonDispatchable = modalidade.includes('TIPO III');
+    const dispatchClass: UfvDispatchClass = isNonDispatchable ? 'UFV (NONS)' : 'UFV (D)';
+    const hasIdOns = (row.id_ons ?? '').trim().length > 0;
+    const uf = (row.id_estado ?? row.nom_estado ?? 'ND').trim().toUpperCase().slice(0, 2) || 'ND';
+
+    activeUfvPlants += 1;
+
+    const md = modMap.get(modalidade) ?? { dispatchClass, units: 0, mw: 0, withIdOns: 0 };
+    md.units += 1;
+    md.mw += safeMw;
+    if (hasIdOns) md.withIdOns += 1;
+    modMap.set(modalidade, md);
+
+    if (isNonDispatchable) {
+      nonsPlants += 1;
+      nonsMw += safeMw;
+      if (hasIdOns) nonsWithOns += 1;
+      const st = nonsStateMap.get(uf) ?? { units: 0, mw: 0 };
+      st.units += 1;
+      st.mw += safeMw;
+      nonsStateMap.set(uf, st);
+
+      if (nonDispatchableSamples.length < 15) {
+        nonDispatchableSamples.push({
+          nome: (row.nom_usina ?? 'UFV').trim(),
+          ceg,
+          modalidade,
+          uf,
+          potenciaMw: round1(safeMw),
+          pontoConexao: (row.nom_pontoconexao ?? '').trim(),
+          statusAneel: statusAneel || 'N/D',
+          hasIdOns,
+        });
+      }
+    } else {
+      dispPlants += 1;
+      dispMw += safeMw;
+      if (hasIdOns) dispWithOns += 1;
+    }
+  }
+
+  return {
+    totalUfvPlants,
+    activeUfvPlants,
+    dispatchable: {
+      code: 'UFV (D)',
+      label: 'Despacháveis / Programadas (Tipo I, II-A, II-B, II-C)',
+      plants: dispPlants,
+      mw: round1(dispMw),
+      withIdOns: dispWithOns,
+    },
+    nonDispatchable: {
+      code: 'UFV (NONS)',
+      label: 'Não Despacháveis / Não Supervisionadas (Tipo III / DIT)',
+      plants: nonsPlants,
+      mw: round1(nonsMw),
+      withIdOns: nonsWithOns,
+      withoutIdOns: Math.max(0, nonsPlants - nonsWithOns),
+    },
+    byModalidade: Array.from(modMap.entries())
+      .map(([modalidade, v]) => ({
+        modalidade,
+        dispatchClass: v.dispatchClass,
+        units: v.units,
+        mw: round1(v.mw),
+        withIdOns: v.withIdOns,
+      }))
+      .sort((a, b) => a.modalidade.localeCompare(b.modalidade)),
+    nonDispatchableByState: Array.from(nonsStateMap.entries())
+      .map(([uf, v]) => ({ uf, units: v.units, mw: round1(v.mw) }))
+      .sort((a, b) => b.mw - a.mw),
+    nonDispatchableSamples,
   };
 }
 

@@ -85,6 +85,8 @@ export function sanitizeLayerPrefs(
     'oimWater',
     'oimOtherPipeline',
     'oimBlackMarble',
+    'basemapOsm',
+    'basemapSatellite',
     'oimLabels',
     'oimBoundaries',
     'oimOsmosePower',

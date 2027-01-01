@@ -42,6 +42,16 @@ interface AssistantStatus {
   wireProtocol: string;
   toolCount: number;
   resources?: RuntimeResourceSnapshot;
+  source?: 'env' | 'local-binary' | 'none';
+  localInstall?: {
+    binaryInstalled: boolean;
+    modelInstalled: boolean;
+    backend: string;
+    quantization: string | null;
+    modelFile: string | null;
+    threads: number;
+    contextSize: number;
+  };
   errorCode: string | null;
   hint: string;
 }
@@ -114,31 +124,28 @@ const RUNTIME_PROFILES: Record<
 > = {
   'ibm-local': {
     label: 'IBM Server System x / Local',
-    note: 'Loopback local via llama-server, Ollama ou vLLM.',
-    command: `export MCP_ENDPOINT_URL="http://localhost:3000/api/mcp"
-export QWEN_API_URL="http://localhost:8080/v1"
-export QWEN_MODEL="Qwen/Qwen2.5-Coder-0.5B-Instruct"
-export QWEN_RUNTIME_LABEL="IBM Server System x"
+    note: 'Sem API externa: detecta CPU/RAM/GPU, baixa o binário e sobe em 127.0.0.1:11435.',
+    command: `npm run qwen:plan
+npm run qwen:install
+npm run qwen:start
+# Opcional: bridge Python MCP em paralelo
 python3 harness/openinframap_mcp_bridge.py \\
   "Qual a capacidade solar UFV ativa no ONS?"`,
   },
   'ci-runner': {
     label: 'CI Runner',
-    note: 'Defina as variáveis nos Secrets / env do runner CI (sem hardcoding).',
-    command: `CI=true \\
-QWEN_API_URL="http://127.0.0.1:8080/v1" \\
-QWEN_MODEL="Qwen/Qwen2.5-Coder-0.5B-Instruct" \\
-QWEN_RUNTIME_LABEL="CI Runner" \\
-python3 harness/openinframap_mcp_bridge.py \\
-  "Status das 12 APIs SINtegre e contagens do SINmaps."`,
+    note: 'Auto-instala e valida o plano de hardware no Ubuntu 24.04 sem API.',
+    command: `CI=true npm run qwen:plan
+CI=true npm run qwen:install
+CI=true npm run qwen:start
+npm run qwen:status`,
   },
   'aistudio-cloud': {
-    label: 'Google AI Studio / HTTPS',
-    note: 'Configure QWEN_API_URL (HTTPS público) nas variáveis do servidor Cloud.',
-    command: `# No ambiente do servidor (Secrets / env vars):
-QWEN_API_URL="https://seu-endpoint-qwen.exemplo/v1"
-QWEN_MODEL="Qwen/Qwen2.5-Coder-0.5B-Instruct"
-QWEN_RUNTIME_LABEL="IBM System x (HTTPS)"`,
+    label: 'Google AI Studio',
+    note: 'Instala llama-server (CPU AVX2/AVX-512) + Q4_K_M localmente no sandbox.',
+    command: `npm run qwen:install
+npm run qwen:start
+# Ou clique em "Iniciar Qwen Local" ao lado (sem API externa).`,
   },
 };
 
@@ -161,6 +168,8 @@ export function QwenHarnessView() {
   );
   const [useMcpTools, setUseMcpTools] = useState<boolean>(true);
   const [qwenRunning, setQwenRunning] = useState(false);
+  const [startingLocal, setStartingLocal] = useState(false);
+  const [localStartError, setLocalStartError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
 
   const [logs, setLogs] = useState<HarnessLogEntry[]>([]);
@@ -218,6 +227,24 @@ export function QwenHarnessView() {
 
   useEffect(() => {
     void loadStatus(false);
+  }, [loadStatus]);
+
+  const handleStartLocalQwen = useCallback(async () => {
+    setStartingLocal(true);
+    setLocalStartError(null);
+    try {
+      const resp = await fetch('/api/assistant/local/start', { method: 'POST' });
+      const json = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || !json.ok) {
+        setLocalStartError(json.error || `Falha ao iniciar Qwen local (HTTP ${resp.status}).`);
+      } else {
+        await loadStatus(true);
+      }
+    } catch (err) {
+      setLocalStartError(err instanceof Error ? err.message : 'Erro de rede ao iniciar llama-server local.');
+    } finally {
+      setStartingLocal(false);
+    }
   }, [loadStatus]);
 
   const parsedToolArgs = useMemo<{ ok: true; value: Record<string, unknown> } | { ok: false }>((
@@ -542,16 +569,26 @@ export function QwenHarnessView() {
           {status?.configured ? (
             <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-400 truncate">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{status.endpointHost ?? status.model}</span>
+              <span className="truncate">
+                {status.source === 'local-binary'
+                  ? `Local (${status.endpointHost})`
+                  : status.endpointHost ?? status.model}
+              </span>
             </div>
           ) : (
             <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-400">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              <span>QWEN_UPSTREAM_UNAVAILABLE</span>
+              <span>
+                {status?.localInstall?.binaryInstalled && status.localInstall.modelInstalled
+                  ? 'Pronto p/ iniciar'
+                  : 'QWEN_UPSTREAM_UNAVAILABLE'}
+              </span>
             </div>
           )}
           <div className="text-[11px] font-mono text-slate-400 truncate">
-            {status?.model ?? 'Qwen/Qwen2.5-Coder-0.5B-Instruct'}
+            {status?.localInstall?.quantization
+              ? `${status.localInstall.backend} · ${status.localInstall.quantization}`
+              : status?.model ?? 'Qwen/Qwen2.5-Coder-0.5B-Instruct'}
           </div>
         </div>
 
@@ -663,7 +700,7 @@ export function QwenHarnessView() {
                   <p className="text-amber-300/90">
                     {status?.configured
                       ? `Endpoint configurado: ${status.endpointHost}. Clique em "Sondar /models" ou envie uma pergunta.`
-                      : 'Sem QWEN_API_URL neste runtime: o envio retorna explicitamente 503 QWEN_UPSTREAM_UNAVAILABLE (sem simulação).'}
+                      : 'Nenhum servidor Qwen em execução: inicie o binário local (sem API) ou configure QWEN_API_URL. Enquanto parado, o envio retorna explicitamente 503 QWEN_UPSTREAM_UNAVAILABLE (sem simulação).'}
                   </p>
                 </div>
               ) : (
@@ -761,14 +798,70 @@ export function QwenHarnessView() {
             </form>
           </section>
 
-          {/* Right Column: Live Environment Profiles (No API key input UI) */}
+          {/* Right Column: Adaptive Local Binary Installer & Environment Profiles */}
           <aside className="border border-slate-800 bg-[#0d1320] rounded-lg p-4 space-y-4">
+            <div className="border border-slate-800 bg-slate-950/60 rounded-md p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-white uppercase tracking-wide">
+                  Binário Local (Sem API)
+                </h3>
+                <span
+                  className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                    status?.configured
+                      ? 'border-emerald-700/60 bg-emerald-950/40 text-emerald-300'
+                      : status?.localInstall?.binaryInstalled && status.localInstall.modelInstalled
+                        ? 'border-sky-700/60 bg-sky-950/40 text-sky-300'
+                        : 'border-amber-700/60 bg-amber-950/40 text-amber-300'
+                  }`}
+                >
+                  {status?.configured
+                    ? 'ATIVO'
+                    : status?.localInstall?.binaryInstalled && status.localInstall.modelInstalled
+                      ? 'INSTALADO'
+                      : 'PENDENTE'}
+                </span>
+              </div>
+              {status?.localInstall && (
+                <dl className="grid grid-cols-2 gap-x-2 gap-y-1 text-[11px] font-mono text-slate-300">
+                  <dt className="text-slate-400">Backend:</dt>
+                  <dd className="text-right">{status.localInstall.backend}</dd>
+                  <dt className="text-slate-400">Quant:</dt>
+                  <dd className="text-right">{status.localInstall.quantization ?? '—'}</dd>
+                  <dt className="text-slate-400">Threads/Ctx:</dt>
+                  <dd className="text-right">
+                    {status.localInstall.threads}t / {status.localInstall.contextSize}
+                  </dd>
+                  <dt className="text-slate-400">Binário/GGUF:</dt>
+                  <dd className="text-right">
+                    {status.localInstall.binaryInstalled ? 'OK' : '—'} /{' '}
+                    {status.localInstall.modelInstalled ? 'OK' : '—'}
+                  </dd>
+                </dl>
+              )}
+              {!status?.configured &&
+                status?.localInstall?.binaryInstalled &&
+                status.localInstall.modelInstalled && (
+                  <button
+                    type="button"
+                    onClick={() => void handleStartLocalQwen()}
+                    disabled={startingLocal}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-60 transition-colors"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>{startingLocal ? 'Iniciando llama-server...' : 'Iniciar Qwen Local'}</span>
+                  </button>
+                )}
+              {localStartError && (
+                <p className="text-[11px] text-rose-300 leading-snug">{localStartError}</p>
+              )}
+            </div>
+
             <div className="space-y-1">
               <h3 className="text-xs font-semibold text-white uppercase tracking-wide">
-                Perfis de Execução (Qwen Compatível)
+                Perfis de Instalação &amp; Execução
               </h3>
               <p className="text-[11px] text-slate-400">
-                Use o mesmo bridge MCP em IBM Server System x, CI Runner ou Cloud via variáveis de ambiente do servidor.
+                Detecta CPU, RAM, disco, AVX2/AVX-512 e GPU (CUDA/Vulkan/Metal) automaticamente.
               </p>
             </div>
 

@@ -13,11 +13,16 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/onsParsers.test.ts src/lib/sessionValidation.test.ts src/utils/vucValidator.test.ts src/utils/smartSearch.test.ts src/server/securityGuards.test.ts src/server/energyDataBrClient.test.ts src/shared/etanolDutosCatalog.test.ts src/lib/mapLayerControls.test.ts src/shared/stv1Wire.test.ts src/server/authAndDb.test.ts",
-    "test:coverage": "tsx --test --experimental-test-coverage src/utils/onsParsers.test.ts src/lib/sessionValidation.test.ts src/utils/vucValidator.test.ts src/utils/smartSearch.test.ts src/server/securityGuards.test.ts src/server/energyDataBrClient.test.ts src/shared/etanolDutosCatalog.test.ts src/lib/mapLayerControls.test.ts src/shared/stv1Wire.test.ts src/server/authAndDb.test.ts",
+    "test": "tsx --test src/utils/onsParsers.test.ts src/lib/sessionValidation.test.ts src/utils/vucValidator.test.ts src/utils/smartSearch.test.ts src/server/securityGuards.test.ts src/server/energyDataBrClient.test.ts src/shared/etanolDutosCatalog.test.ts src/lib/mapLayerControls.test.ts src/shared/stv1Wire.test.ts src/shared/qwenRuntimePlanner.test.ts src/server/authAndDb.test.ts",
+    "test:coverage": "tsx --test --experimental-test-coverage src/utils/onsParsers.test.ts src/lib/sessionValidation.test.ts src/utils/vucValidator.test.ts src/utils/smartSearch.test.ts src/server/securityGuards.test.ts src/server/energyDataBrClient.test.ts src/shared/etanolDutosCatalog.test.ts src/lib/mapLayerControls.test.ts src/shared/stv1Wire.test.ts src/shared/qwenRuntimePlanner.test.ts src/server/authAndDb.test.ts",
     "test:integration": "RUN_SERVER=false NODE_ENV=production tsx --test tests/integration/health.test.ts tests/integration/deterministic.test.ts tests/integration/auth.test.ts tests/integration/ons-live.test.ts tests/integration/fallback.test.ts tests/integration/geo-live.test.ts",
     "test:integration:fast": "RUN_SERVER=false NODE_ENV=production tsx --test tests/integration/health.test.ts tests/integration/deterministic.test.ts tests/integration/auth.test.ts",
-    "test:smoke": "node scripts/smoke.mjs"
+    "test:smoke": "node scripts/smoke.mjs",
+    "qwen:plan": "bash scripts/install-qwen-local.sh --plan",
+    "qwen:install": "bash scripts/install-qwen-local.sh --install",
+    "qwen:start": "bash scripts/install-qwen-local.sh --start",
+    "qwen:status": "bash scripts/install-qwen-local.sh --status",
+    "qwen:stop": "bash scripts/install-qwen-local.sh --stop"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

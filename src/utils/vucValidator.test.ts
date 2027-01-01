@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   computeCanonicalSha256Hex,
   computeOnsSolarCapacity,
+  computeOnsUfvModalidadeReport,
   computeVucSummary,
   parseUserAssetCsvToGeoJson,
   validateOimCatalogCompleteness,
@@ -18,11 +19,11 @@ test('validateOimCatalogCompleteness covers all 6 sources and required OIM infra
 
 test('computeOnsSolarCapacity separates active UFV units from deactivated and non-solar units', () => {
   const sampleCsv = [
-    'id_subsistema;id_estado;nom_usina;nom_tipousina;nom_combustivel;val_potenciaefetiva;dat_desativacao;nom_municipio',
-    'NE;BA;UFV BOM JESUS;FOTOVOLTAICA;SOL;120,5;;Bom Jesus da Lapa',
-    'SE;MG;UFV PIRAPORA;UFV;SOL;85,3;;Pirapora',
-    'NE;CE;UFV ANTIGA;FOTOVOLTAICA;SOL;40,0;2023-05-01;Fortaleza',
-    'SE;SP;UHE ILHA SOLTEIRA;HIDROELETRICA;HIDRAULICA;3444,0;;Ilha Solteira',
+    'id_subsistema;id_estado;nom_usina;nom_modalidadeoperacao;nom_tipousina;nom_combustivel;val_potenciaefetiva;dat_desativacao;nom_municipio',
+    'NE;BA;UFV BOM JESUS;TIPO II-C;FOTOVOLTAICA;SOL;120,5;;Bom Jesus da Lapa',
+    'SE;MG;UFV PIRAPORA;TIPO II-B;UFV;SOL;85,3;;Pirapora',
+    'NE;CE;UFV ANTIGA;TIPO II-C;FOTOVOLTAICA;SOL;40,0;2023-05-01;Fortaleza',
+    'SE;SP;UHE ILHA SOLTEIRA;TIPO I;HIDROELETRICA;HIDRAULICA;3444,0;;Ilha Solteira',
   ].join('\n');
 
   const report = computeOnsSolarCapacity(sampleCsv);
@@ -31,6 +32,30 @@ test('computeOnsSolarCapacity separates active UFV units from deactivated and no
   assert.equal(report.ufvMw, 205.8);
   assert.equal(report.byState[0]?.uf, 'BA');
   assert.equal(report.bySubsystem.length, 2);
+  assert.equal(report.ufvByModalidade?.length, 2);
+  assert.equal(report.ufvByModalidade?.[0]?.dispatchClass, 'UFV (D)');
+});
+
+test('computeOnsUfvModalidadeReport separates UFV (D) from UFV (NONS) Tipo III plants', () => {
+  const sampleCsv = [
+    'nom_usina;ceg;nom_modalidadeoperacao;val_potenciaautorizada;sgl_centrooperacao;nom_pontoconexao;id_estado;nom_estado;sts_aneel;id_ons',
+    'UFV CENTRAL A;UFV.RS.BA.001.01;TIPO II-C;100.0;COSR-NE;SE 230 kV;BA;BAHIA;A;BAUFA1',
+    'UFV DISP B;UFV.RS.CE.002.01;TIPO II-B;30.0;COSR-NE;SE 69 kV;CE;CEARA;A;',
+    'APE DALLA COSTA;UFV.RS.RS.003.01;TIPO III;1.9;COSR-S;Rede de Distribuição 13,8 kV;RS;RIO GRANDE DO SUL;A;',
+    'UFV DIT C;UFV.RS.SP.004.01;TIPO III (EM DIT);15.5;COSR-SE;DIT 138 kV;SP;SAO PAULO;A;SPUFD1',
+    'UFV INATIVA;UFV.RS.MG.005.01;TIPO III;5.0;COSR-SE;Rede;MG;MINAS GERAIS;I;',
+    'EOL EXEMPLO;EOL.CV.RN.006.01;TIPO II-C;40.0;COSR-NE;SE 230 kV;RN;RIO GRANDE DO NORTE;A;',
+  ].join('\n');
+
+  const report = computeOnsUfvModalidadeReport(sampleCsv);
+  assert.equal(report.totalUfvPlants, 5);
+  assert.equal(report.activeUfvPlants, 4);
+  assert.equal(report.dispatchable.plants, 2);
+  assert.equal(report.dispatchable.mw, 130);
+  assert.equal(report.nonDispatchable.plants, 2);
+  assert.equal(report.nonDispatchable.mw, 17.4);
+  assert.equal(report.nonDispatchable.withoutIdOns, 1);
+  assert.equal(report.nonDispatchableSamples[0]?.nome, 'APE DALLA COSTA');
 });
 
 test('parseUserAssetCsvToGeoJson parses semicolon PT-BR CSV and rejects invalid coordinates', () => {

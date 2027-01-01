@@ -3,9 +3,47 @@ import type { VoltageFilterId } from './sessionValidation';
 
 export type RightDrawerMode = 'none' | 'camadas' | 'legenda';
 
+export type BasemapId = 'osm' | 'satellite' | 'dark';
+
 export interface LayerControlItem<K extends string = string> {
   key: K;
   label: string;
+}
+
+export interface BasemapOption {
+  id: BasemapId;
+  label: string;
+  description: string;
+}
+
+export interface GlobalMapRegion {
+  id: 'world' | 'brazil' | 'europe' | 'north-america' | 'asia';
+  label: string;
+  center: [number, number];
+  zoom: number;
+}
+
+export const OIM_BASEMAP_OPTIONS: ReadonlyArray<BasemapOption> = [
+  { id: 'osm', label: 'OpenStreetMap', description: 'Mapa diurno padrão (global)' },
+  { id: 'satellite', label: 'Satélite', description: 'Imagem orbital global (Esri)' },
+  { id: 'dark', label: 'Escuro (Noite)', description: 'Alto contraste para redes' },
+];
+
+export const GLOBAL_MAP_REGIONS: ReadonlyArray<GlobalMapRegion> = [
+  { id: 'world', label: 'Mundo', center: [10, 18], zoom: 1.8 },
+  { id: 'brazil', label: 'Brasil', center: [-50.5, -14.5], zoom: 3.8 },
+  { id: 'europe', label: 'Europa', center: [10.5, 50.5], zoom: 4.3 },
+  { id: 'north-america', label: 'Am. Norte', center: [-97, 39], zoom: 3.4 },
+  { id: 'asia', label: 'Ásia', center: [104, 34], zoom: 3.2 },
+];
+
+export function resolveActiveBasemap(prefs: {
+  basemapOsm?: boolean;
+  basemapSatellite?: boolean;
+}): BasemapId {
+  if (prefs.basemapSatellite) return 'satellite';
+  if (prefs.basemapOsm === false) return 'dark';
+  return 'osm';
 }
 
 export const OIM_CAMADAS_OVERLAYS = [

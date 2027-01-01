@@ -14,6 +14,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { OIM_IMPLEMENTATION_GAPS } from '../shared/oimLayersCatalog';
 import type {
   OnsSolarCapacityReport,
+  OnsUfvModalidadeReport,
   VucCheckGroup,
   VucCheckResult,
   VucCheckStatus,
@@ -91,15 +92,22 @@ function StatusBadge({ status }: { status: VucCheckStatus }) {
 export function VucValidationView({ customLayerSummary }: VucValidationViewProps) {
   const [report, setReport] = useState<VucValidationReport | null>(null);
   const [solarCap, setSolarCap] = useState<OnsSolarCapacityReport | null>(null);
+  const [ufvMod, setUfvMod] = useState<OnsUfvModalidadeReport | null>(null);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedSha, setCopiedSha] = useState(false);
 
   const loadSolar = useCallback(async () => {
     try {
-      const resp = await fetch('/api/ons/capacidade-solar');
-      if (resp.ok) {
-        setSolarCap((await resp.json()) as OnsSolarCapacityReport);
+      const [capResp, modResp] = await Promise.all([
+        fetch('/api/ons/capacidade-solar'),
+        fetch('/api/ons/ufv-modalidades'),
+      ]);
+      if (capResp.ok) {
+        setSolarCap((await capResp.json()) as OnsSolarCapacityReport);
+      }
+      if (modResp.ok) {
+        setUfvMod((await modResp.json()) as OnsUfvModalidadeReport);
       }
     } catch {
       // handled transparently by VUC runner
@@ -323,13 +331,13 @@ export function VucValidationView({ customLayerSummary }: VucValidationViewProps
         </div>
 
         <div className="border border-slate-800 bg-[#0d1320] rounded-lg p-4">
-          <div className="text-[11px] text-slate-400 uppercase tracking-wide">Solar FV Centralizada (ONS)</div>
+          <div className="text-[11px] text-slate-400 uppercase tracking-wide">UFV (D) Despachável (ONS)</div>
           <div className="text-2xl font-bold font-mono tabular-nums text-amber-300 mt-1">
             {solarCap ? `${solarCap.ufvUnits.toLocaleString('pt-BR')} UGs` : '—'}
           </div>
           <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
             {solarCap
-              ? `${solarCap.ufvMw.toLocaleString('pt-BR')} MW ativos (de ${solarCap.totalUnits.toLocaleString('pt-BR')} UGs totais ONS)`
+              ? `${solarCap.ufvMw.toLocaleString('pt-BR')} MW ativos · ${ufvMod ? `${ufvMod.nonDispatchable.plants.toLocaleString('pt-BR')} UFV (NONS)` : 'carregando NONS...'}`
               : 'Carregando CAPACIDADE_GERACAO.csv ao vivo...'}
           </div>
         </div>
@@ -341,7 +349,7 @@ export function VucValidationView({ customLayerSummary }: VucValidationViewProps
         </div>
       )}
 
-      {/* Honest Explanation: Why ONS has thousands vs. Millions of PV systems */}
+      {/* Honest Explanation: UFV (D) vs UFV (NONS) vs Millions of MMGD */}
       <section className="border border-amber-900/50 bg-[#121622] rounded-lg p-5 space-y-4">
         <div className="flex items-start gap-3">
           <Sun className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
@@ -350,32 +358,150 @@ export function VucValidationView({ customLayerSummary }: VucValidationViewProps
               Por que o ONS enxerga milhares de ativos FV enquanto o Brasil tem milhões?
             </h3>
             <p className="text-xs text-slate-300 leading-relaxed">
-              O ONS supervisiona apenas a <strong className="text-white">geração centralizada e despachável</strong> conectada à Rede Básica
+              O <code className="font-mono text-amber-300">CAPACIDADE_GERACAO.csv</code> do ONS lista apenas usinas{' '}
+              <strong className="text-white">UFV (D) — Despacháveis / Programadas</strong> (Tipos I, II-A, II-B e II-C
               {solarCap
-                ? ` (${solarCap.ufvUnits.toLocaleString('pt-BR')} unidades geradoras UFV ativas / ${solarCap.ufvMw.toLocaleString('pt-BR')} MW medidos ao vivo em CAPACIDADE_GERACAO.csv).`
-                : ' (carregando contagem real do ONS Open Data...).'}{' '}
-              Os <strong className="text-white">milhões de sistemas solares distribuídos (MMGD)</strong> em telhados, fazendas e comércios estão registrados na{' '}
-              <strong className="text-white">ANEEL</strong> (<code className="font-mono text-amber-300">dadosabertos.aneel.gov.br</code>) e também parcialmente no heatmap global do OpenInfraMap (<code className="font-mono text-sky-300">solar_heatmap</code>).
-              Enquanto o ZIP oficial da ANEEL estiver inacessível neste sandbox cloud ou nenhuma camada local CSV/GeoJSON for importada no mapa, o VUC mantém honestamente o status{' '}
-              <code className="font-mono text-amber-300">VUC_REJECT</code>.
+                ? `: ${solarCap.ufvUnits.toLocaleString('pt-BR')} UGs ativas / ${solarCap.ufvMw.toLocaleString('pt-BR')} MW`
+                : ''}
+              ). A partir do dataset oficial <code className="font-mono text-sky-300">MODALIDADE_USINA.csv</code> (Submódulo 7.2 ONS),
+              agora também identificamos ao vivo as usinas{' '}
+              <strong className="text-white">UFV (NONS) — Não Despacháveis</strong> (Tipo III e Tipo III em DIT
+              {ufvMod
+                ? `: ${ufvMod.nonDispatchable.plants.toLocaleString('pt-BR')} usinas ativas / ${ufvMod.nonDispatchable.mw.toLocaleString('pt-BR')} MW, sendo ${ufvMod.nonDispatchable.withoutIdOns.toLocaleString('pt-BR')} sem id_ons`
+                : ''}
+              ). Os <strong className="text-white">milhões de sistemas MMGD</strong> residenciais/comerciais permanecem na{' '}
+              <strong className="text-white">ANEEL</strong> (<code className="font-mono text-amber-300">dadosabertos.aneel.gov.br</code>) e parcialmente no{' '}
+              <code className="font-mono text-sky-300">solar_heatmap</code> do OpenInfraMap — mantendo{' '}
+              <code className="font-mono text-amber-300">VUC_REJECT</code> até que o ZIP ANEEL esteja acessível ou seja importado.
             </p>
             {customLayerSummary ? (
               <p className="text-xs text-cyan-300 font-medium">
-                Camada personalizada carregada no Mapa SIN: {customLayerSummary.name} (
+                Camada personalizada carregada no Mapa Global: {customLayerSummary.name} (
                 {customLayerSummary.count.toLocaleString('pt-BR')} pontos).
               </p>
             ) : (
               <p className="text-[11px] text-slate-400">
-                Dica: use o botão <strong className="text-slate-200">Adicionar</strong> (ícone de upload na barra direita do Mapa SIN) para importar qualquer extrato CSV/GeoJSON da ANEEL MMGD (até 10.000 pontos por camada).
+                Dica: use o botão <strong className="text-slate-200">Adicionar</strong> (ícone de upload na barra direita do Mapa Global) para importar qualquer extrato CSV/GeoJSON da ANEEL MMGD (até 10.000 pontos por camada).
               </p>
             )}
           </div>
         </div>
 
+        {/* UFV (D) vs UFV (NONS) Breakdown */}
+        {ufvMod && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-slate-800/80">
+            <div className="rounded-md border border-amber-800/50 bg-slate-900/80 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-amber-300 font-mono">
+                  UFV (D) · Despacháveis ONS
+                </span>
+                <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+                  {ufvMod.dispatchable.plants.toLocaleString('pt-BR')} usinas outorgadas
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Tipos I, II-A, II-B e II-C · Programação centralizada / Rede Básica
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(solarCap?.ufvByModalidade ?? []).map((m) => (
+                  <span
+                    key={m.modalidade}
+                    className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-950/60 text-amber-200 border border-amber-800/50 tabular-nums"
+                  >
+                    {m.modalidade}: {m.units.toLocaleString('pt-BR')} UGs · {m.mw.toLocaleString('pt-BR')} MW
+                  </span>
+                ))}
+                {!solarCap?.ufvByModalidade?.length &&
+                  ufvMod.byModalidade
+                    .filter((m) => m.dispatchClass === 'UFV (D)')
+                    .map((m) => (
+                      <span
+                        key={m.modalidade}
+                        className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-950/60 text-amber-200 border border-amber-800/50 tabular-nums"
+                      >
+                        {m.modalidade}: {m.units.toLocaleString('pt-BR')} usinas
+                      </span>
+                    ))}
+              </div>
+            </div>
+
+            <div className="rounded-md border border-cyan-800/50 bg-slate-900/80 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-cyan-300 font-mono">
+                  UFV (NONS) · Não Despacháveis
+                </span>
+                <span className="text-[11px] font-mono text-white tabular-nums">
+                  {ufvMod.nonDispatchable.plants.toLocaleString('pt-BR')} usinas ·{' '}
+                  {ufvMod.nonDispatchable.mw.toLocaleString('pt-BR')} MW
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Tipo III &amp; Tipo III (EM DIT) · Conectadas em distribuição ·{' '}
+                <strong className="text-cyan-200">{ufvMod.nonDispatchable.withoutIdOns}</strong> sem{' '}
+                <code className="font-mono">id_ons</code>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {ufvMod.byModalidade
+                  .filter((m) => m.dispatchClass === 'UFV (NONS)')
+                  .map((m) => (
+                    <span
+                      key={m.modalidade}
+                      className="px-2 py-0.5 rounded text-[10px] font-mono bg-cyan-950/60 text-cyan-200 border border-cyan-800/50 tabular-nums"
+                    >
+                      {m.modalidade}: {m.units.toLocaleString('pt-BR')} usinas · {m.mw.toLocaleString('pt-BR')} MW
+                    </span>
+                  ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {ufvMod && ufvMod.nonDispatchableSamples.length > 0 && (
+          <div className="pt-3 border-t border-slate-800/80 space-y-2">
+            <div className="text-[11px] text-cyan-300 font-medium">
+              Amostra real de usinas UFV (NONS) — Tipo III (MODALIDADE_USINA.csv ao vivo):
+            </div>
+            <div className="overflow-x-auto rounded border border-slate-800 bg-slate-950/60">
+              <table className="w-full text-left text-[11px]">
+                <thead className="border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="px-3 py-1.5 font-medium">Usina</th>
+                    <th className="px-3 py-1.5 font-medium">UF</th>
+                    <th className="px-3 py-1.5 font-medium">Modalidade</th>
+                    <th className="px-3 py-1.5 font-medium">Ponto de Conexão</th>
+                    <th className="px-3 py-1.5 font-medium text-right">MW aut.</th>
+                    <th className="px-3 py-1.5 font-medium text-center">id_ons</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono">
+                  {ufvMod.nonDispatchableSamples.slice(0, 8).map((p) => (
+                    <tr key={p.ceg} className="hover:bg-slate-800/30">
+                      <td className="px-3 py-1.5 text-slate-100 font-sans whitespace-nowrap">{p.nome}</td>
+                      <td className="px-3 py-1.5 text-slate-300">{p.uf}</td>
+                      <td className="px-3 py-1.5 text-cyan-300 whitespace-nowrap">{p.modalidade}</td>
+                      <td className="px-3 py-1.5 text-slate-400 font-sans truncate max-w-[240px]">
+                        {p.pontoConexao || '—'}
+                      </td>
+                      <td className="px-3 py-1.5 text-right text-amber-200 tabular-nums">
+                        {p.potenciaMw.toLocaleString('pt-BR')}
+                      </td>
+                      <td className="px-3 py-1.5 text-center">
+                        <span className={p.hasIdOns ? 'text-emerald-300' : 'text-slate-500'}>
+                          {p.hasIdOns ? 'SIM' : 'NÃO'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
         {solarCap && solarCap.byState.length > 0 && (
           <div className="pt-3 border-t border-slate-800/80">
             <div className="text-[11px] text-slate-400 mb-2">
-              Distribuição real das UFVs ativas no ONS por UF (MW efetivos):
+              Distribuição real das UFVs (D) ativas no ONS por UF (MW efetivos):
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-2">
               {solarCap.byState.slice(0, 12).map((st) => (
