@@ -51,7 +51,7 @@ jobs:
       - name: Install npm dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
+            npm ci --ignore-scripts --no-audit --no-fund
           else
             npm install --no-audit --no-fund
           fi
@@ -102,7 +102,7 @@ jobs:
             sleep 1
           done
 
-          jq -e '.status == "ok"' /tmp/health.json
+          jq -e '.ok == true' /tmp/health.json
           curl -sf -X POST http://localhost:3000/api/mcp \
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
