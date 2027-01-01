@@ -10,7 +10,10 @@
  *   const res = await fetch(`${fx.baseUrl}/api/health`);
  *   await fx.close();
  */
+import crypto from 'node:crypto';
 import type { Server } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { createApp } from '../../server.ts';
 
 export interface TestServerFixture {
@@ -21,6 +24,15 @@ export interface TestServerFixture {
 }
 
 export async function startTestServer(): Promise<TestServerFixture> {
+  if (!process.env.BETTER_AUTH_SECRET || process.env.BETTER_AUTH_SECRET.trim().length < 32) {
+    process.env.BETTER_AUTH_SECRET = crypto.randomBytes(32).toString('hex');
+  }
+  if (!process.env.SQLITE_DB_PATH) {
+    process.env.SQLITE_DB_PATH = path.join(
+      os.tmpdir(),
+      `openinframap-int-${process.pid}.sqlite`
+    );
+  }
   const app = await createApp();
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>((resolve, reject) => {

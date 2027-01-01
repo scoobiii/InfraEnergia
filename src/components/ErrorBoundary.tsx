@@ -26,7 +26,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <div className="min-h-screen bg-[#0b0f17] text-slate-100 flex items-center justify-center p-6">
           <div className="max-w-md w-full border border-rose-800/70 bg-[#0d1320] rounded-lg p-6 space-y-3">
             <h1 className="text-base font-semibold text-white">
-              Ocorreu um erro ao carregar a sessão
+              Ocorreu um erro inesperado na interface
             </h1>
             <p className="text-xs text-slate-300 font-mono break-all">
               {this.state.message}

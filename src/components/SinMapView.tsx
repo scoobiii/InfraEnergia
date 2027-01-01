@@ -259,6 +259,17 @@ function safeSetVisibility(
   }
 }
 
+function detectWebGL2Support(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    return Boolean(gl);
+  } catch {
+    return false;
+  }
+}
+
 export function SinMapView({
   layerCounts,
   balanceSeries,
@@ -283,6 +294,7 @@ export function SinMapView({
   const [mapReady, setMapReady] = useState(false);
   const [loadingLayers, setLoadingLayers] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [webglError, setWebglError] = useState<string | null>(null);
 
   const [panelOpen, setPanelOpen] = useState(true);
   const [oimLayersOpen, setOimLayersOpen] = useState(false);
@@ -453,22 +465,46 @@ export function SinMapView({
   // Initialize MapLibre Globe + all 6 live OpenInfraMap vector tile sources
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
+    if (!detectWebGL2Support()) {
+      setWebglError(
+        'WebGL2 is required to display this map, but this browser/GPU environment did not provide a WebGL2 context.'
+      );
+      return;
+    }
+
+    setWebglError(null);
     setWorkerUrl(maplibreWorkerUrl);
 
     const containerEl = containerRef.current;
-    const map = new MapLibreMap({
-      container: containerEl,
-      style: BASEMAP_STYLE,
-      center: BRAZIL_CENTER,
-      zoom: BRAZIL_ZOOM,
-      pitch: 0,
-      attributionControl: { compact: true },
-      maxZoom: 18,
-      minZoom: 1.3,
-    });
+    let map: MapLibreMap;
+    try {
+      map = new MapLibreMap({
+        container: containerEl,
+        style: BASEMAP_STYLE,
+        center: BRAZIL_CENTER,
+        zoom: BRAZIL_ZOOM,
+        pitch: 0,
+        attributionControl: { compact: true },
+        maxZoom: 18,
+        minZoom: 1.3,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'WebGL2 indisponível para inicializar o mapa 3D.';
+      setWebglError(msg);
+      return;
+    }
 
     map.addControl(new ScaleControl({ maxWidth: 110, unit: 'metric' }), 'bottom-left');
     mapRef.current = map;
+
+    const handleContextLost = (evt: Event) => {
+      evt.preventDefault();
+      setWebglError('O contexto WebGL2 foi perdido pelo driver gráfico. Recarregue a página ou ative aceleração por hardware.');
+    };
+    map.getCanvas().addEventListener('webglcontextlost', handleContextLost);
 
     const resizeObserver = new ResizeObserver(() => {
       if (mapRef.current) mapRef.current.resize();
@@ -1097,6 +1133,7 @@ export function SinMapView({
 
     return () => {
       resizeObserver.disconnect();
+      map.getCanvas().removeEventListener('webglcontextlost', handleContextLost);
       searchMarkerRef.current?.remove();
       searchMarkerRef.current = null;
       map.remove();
@@ -1525,6 +1562,51 @@ export function SinMapView({
       {/* Main Map Area */}
       <div className="relative flex-1 min-h-[540px] bg-[#060a14] overflow-hidden">
         <div ref={containerRef} className="sinmap-container absolute inset-0 w-full h-full" />
+
+        {webglError && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#060a14]/95 p-6">
+            <div className="max-w-lg w-full rounded-lg border border-amber-700/70 bg-[#0d1320] p-6 space-y-3 shadow-2xl">
+              <div className="flex items-center gap-2 text-amber-300">
+                <Globe className="w-5 h-5 shrink-0" />
+                <h2 className="text-sm font-semibold text-white">
+                  WebGL2 indisponível neste navegador
+                </h2>
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed font-mono break-words bg-slate-900/80 border border-slate-800 rounded p-2.5">
+                {webglError}
+              </p>
+              <div className="text-xs text-slate-300 space-y-1.5 leading-relaxed">
+                <p>
+                  Todas as demais abas (<strong>Equipamentos</strong>, <strong>Carga &amp; Hidro</strong>,{' '}
+                  <strong>API Explorer</strong>, <strong>Validação VUC</strong>,{' '}
+                  <strong>Harness &amp; Qwen</strong> e <strong>Entrar</strong>) continuam funcionando normalmente.
+                </p>
+                <p className="text-slate-400">
+                  Para ativar o mapa 3D no Linux/Debian:
+                </p>
+                <ul className="list-disc list-inside text-[11px] text-slate-400 space-y-1">
+                  <li>
+                    <strong>Firefox:</strong> abra <code className="font-mono text-slate-200">about:config</code>, ative{' '}
+                    <code className="font-mono text-slate-200">webgl.force-enabled = true</code> (ou habilite aceleração por hardware em Configurações) e reinicie o navegador.
+                  </li>
+                  <li>
+                    <strong>Chromium/Chrome:</strong> verifique <code className="font-mono text-slate-200">chrome://gpu</code> e ative <em>Use graphics acceleration when available</em>.
+                  </li>
+                </ul>
+              </div>
+              <div className="pt-1 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-sky-600 text-white hover:bg-sky-500 transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Tentar novamente</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Floating Left Panel: Global Smart Search + Layer Switcher */}
         {panelOpen && (

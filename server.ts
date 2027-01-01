@@ -57,12 +57,31 @@ import {
   LruTtlCache,
   SerialIntervalQueue,
   SlidingWindowRateLimiter,
-  extractBearerToken,
   isSameOriginRequest,
   validateQwenEndpointUrl,
   validateUpstreamUrl,
 } from './src/server/securityGuards.ts';
-import { verifyFirebaseIdToken, type VerifiedFirebaseToken } from './src/server/firebaseTokenVerifier.ts';
+import { fromNodeHeaders, toNodeHandler } from 'better-auth/node';
+import {
+  deleteApiHistoryEntry,
+  deleteSavedAssetEntry,
+  deleteSearchHistoryEntry,
+  getAppDatabase,
+  insertApiHistory,
+  insertSearchHistory,
+  listApiHistory,
+  listSavedAssets,
+  listSearchHistory,
+  loadOrCreateUserPreferences,
+  updateUserPreferences,
+  upsertSavedAsset,
+} from './src/server/appDatabase.ts';
+import {
+  getAuth,
+  getAuthCapabilities,
+  initializeAuthAndDatabase,
+} from './src/server/auth.ts';
+import { getSmtpConfig, SmtpNotConfiguredError } from './src/server/mailer.ts';
 import {
   fetchCargaSerie,
   fetchCoberturaBalanco,
@@ -282,8 +301,32 @@ function sendError(res: Response, status: number, code: string, detail: string) 
   res.status(status).json({ error: detail, code, status });
 }
 
+interface SessionUser {
+  id: string;
+  email: string;
+  name?: string | null;
+  image?: string | null;
+  emailVerified: boolean;
+}
+
 interface AuthedRequest extends Request {
-  verifiedUser?: VerifiedFirebaseToken;
+  verifiedUser?: SessionUser;
+}
+
+async function resolveSessionUser(req: Request): Promise<SessionUser | null> {
+  const session = await getAuth().api.getSession({
+    headers: fromNodeHeaders(req.headers),
+  });
+  if (!session?.user) {
+    return null;
+  }
+  return {
+    id: session.user.id,
+    email: session.user.email,
+    name: session.user.name,
+    image: session.user.image,
+    emailVerified: Boolean(session.user.emailVerified),
+  };
 }
 
 async function optionalOrRequiredAuth(
@@ -305,26 +348,64 @@ async function optionalOrRequiredAuth(
     return;
   }
 
-  const token = extractBearerToken(req.header('authorization'));
-  if (!token) {
-    if (REQUIRE_API_AUTH) {
-      sendError(res, 401, 'AUTH_REQUIRED', 'Autenticação Firebase Bearer obrigatória nesta rota.');
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) {
+      if (REQUIRE_API_AUTH) {
+        sendError(res, 401, 'AUTH_REQUIRED', 'Autenticação Better Auth obrigatória nesta rota.');
+        return;
+      }
+      next();
       return;
     }
-    next();
-    return;
-  }
-
-  try {
-    const verified = await verifyFirebaseIdToken(token);
-    req.verifiedUser = verified;
+    req.verifiedUser = user;
     next();
   } catch (err) {
     sendError(
       res,
       401,
-      'INVALID_AUTH_TOKEN',
-      err instanceof Error ? err.message : 'Token Firebase inválido.'
+      'INVALID_AUTH_SESSION',
+      err instanceof Error ? err.message : 'Sessão inválida.'
+    );
+  }
+}
+
+async function requireAuthenticatedSession(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    !isSameOriginRequest(
+      req.header('origin'),
+      req.header('host'),
+      req.header('x-forwarded-host')
+    )
+  ) {
+    sendError(res, 403, 'ORIGIN_MISMATCH', 'Origem da requisição não corresponde ao host do servidor.');
+    return;
+  }
+  try {
+    const user = await resolveSessionUser(req);
+    if (!user) {
+      sendError(res, 401, 'AUTH_REQUIRED', 'Faça login para acessar sua sessão e histórico.');
+      return;
+    }
+    const smtp = getSmtpConfig();
+    if (smtp.configured && !user.emailVerified && req.method !== 'GET') {
+      sendError(res, 403, 'EMAIL_NOT_VERIFIED', 'Verifique seu e-mail para salvar alterações.');
+      return;
+    }
+    req.verifiedUser = user;
+    next();
+  } catch (err) {
+    sendError(
+      res,
+      401,
+      'INVALID_AUTH_SESSION',
+      err instanceof Error ? err.message : 'Falha ao validar sessão.'
     );
   }
 }
@@ -1146,6 +1227,7 @@ async function executeMcpTool(name: string, rawArgs: Record<string, unknown>) {
 }
 
 export async function createApp(): Promise<ReturnType<typeof express>> {
+  const { db: appDb, auth } = await initializeAuthAndDatabase();
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -1158,12 +1240,34 @@ export async function createApp(): Promise<ReturnType<typeof express>> {
     next();
   });
 
+  app.get('/api/auth/capabilities', (_req: Request, res: Response) => {
+    res.json(getAuthCapabilities());
+  });
+
+  // Better Auth handler MUST run before express.json() so raw body streams remain intact.
+  const authHandler = toNodeHandler(auth);
+  app.all('/api/auth/*', createRateLimitMiddleware(generalLimiter, 'auth'), (req, res) => {
+    void authHandler(req, res).catch((err: unknown) => {
+      if (err instanceof SmtpNotConfiguredError) {
+        sendError(res, 503, err.code, err.message);
+        return;
+      }
+      sendError(
+        res,
+        500,
+        'AUTH_HANDLER_ERROR',
+        err instanceof Error ? err.message : 'Erro interno de autenticação.'
+      );
+    });
+  });
+
   app.use(express.json({ limit: '100kb' }));
   app.use('/api', createRateLimitMiddleware(generalLimiter, 'api'));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     const cfg = getSintegreConfig();
     const qwenCfg = getQwenConfig();
+    const authCaps = getAuthCapabilities();
     res.json({
       ok: true,
       sintegreConfigured: cfg.sintegreConfigured,
@@ -1171,6 +1275,11 @@ export async function createApp(): Promise<ReturnType<typeof express>> {
       qwenConfigured: qwenCfg.configured,
       qwenModel: qwenCfg.model,
       requireApiAuth: REQUIRE_API_AUTH,
+      authProvider: authCaps.provider,
+      dbEngine: authCaps.dbEngine,
+      dbLabel: authCaps.dbLabel,
+      smtpConfigured: authCaps.smtpConfigured,
+      googleEnabled: authCaps.googleEnabled,
       nominatimPolicy: 'explicit_submit_only_1rps_queue',
       restrictedArcgisFolders: RESTRICTED_ARCGIS_FOLDERS,
       allowedHosts: Array.from(ALLOWED_UPSTREAM_HOSTS),
@@ -1180,6 +1289,240 @@ export async function createApp(): Promise<ReturnType<typeof express>> {
       timestamp: new Date().toISOString(),
     });
   });
+
+  // Owner-isolated session & persistence API (Better Auth + SQLite WAL / PostgreSQL)
+  app.get('/api/session', requireAuthenticatedSession, async (req: AuthedRequest, res: Response) => {
+    try {
+      const user = req.verifiedUser!;
+      const session = await loadOrCreateUserPreferences(appDb, user);
+      res.json({ user, session });
+    } catch (err) {
+      sendError(
+        res,
+        500,
+        'SESSION_LOAD_FAILED',
+        err instanceof Error ? err.message : 'Falha ao carregar sessão do banco de dados.'
+      );
+    }
+  });
+
+  app.patch(
+    '/api/session/preferences',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const user = req.verifiedUser!;
+        const body = (req.body ?? {}) as Record<string, unknown>;
+        const updated = await updateUserPreferences(appDb, user.id, user, {
+          lastTab: body.lastTab as never,
+          preferredArea: body.preferredArea as never,
+          preferredDays: body.preferredDays as never,
+          voltageFilter: body.voltageFilter as never,
+          sintegreUsernameHint:
+            typeof body.sintegreUsernameHint === 'string' ? body.sintegreUsernameHint : undefined,
+          layerPrefs:
+            body.layerPrefs && typeof body.layerPrefs === 'object'
+              ? (body.layerPrefs as Record<string, boolean>)
+              : undefined,
+        });
+        res.json({ ok: true, session: updated });
+      } catch (err) {
+        sendError(
+          res,
+          400,
+          'PREFERENCES_UPDATE_FAILED',
+          err instanceof Error ? err.message : 'Falha ao atualizar preferências.'
+        );
+      }
+    }
+  );
+
+  app.get(
+    '/api/session/api-history',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const items = await listApiHistory(appDb, req.verifiedUser!.id);
+        res.json({ items });
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          'API_HISTORY_LOAD_FAILED',
+          err instanceof Error ? err.message : 'Falha ao listar histórico de APIs.'
+        );
+      }
+    }
+  );
+
+  app.post(
+    '/api/session/api-history',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const b = (req.body ?? {}) as Record<string, unknown>;
+        const item = await insertApiHistory(appDb, req.verifiedUser!.id, {
+          apiSlug: String(b.apiSlug ?? ''),
+          accessMode: b.accessMode === 'public_live' ? 'public_live' : 'sintegre_auth',
+          ok: Boolean(b.ok),
+          httpStatus: Number(b.httpStatus ?? 0),
+          code: String(b.code ?? ''),
+          latencyMs: Number(b.latencyMs ?? 0),
+          recordCount:
+            b.recordCount === null || b.recordCount === undefined ? null : Number(b.recordCount),
+          sourceUrl: String(b.sourceUrl ?? ''),
+          message: String(b.message ?? ''),
+        });
+        res.status(201).json({ item });
+      } catch (err) {
+        sendError(
+          res,
+          400,
+          'API_HISTORY_SAVE_FAILED',
+          err instanceof Error ? err.message : 'Falha ao salvar histórico de API.'
+        );
+      }
+    }
+  );
+
+  app.delete(
+    '/api/session/api-history/:id',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const deleted = await deleteApiHistoryEntry(appDb, req.verifiedUser!.id, String(req.params.id ?? ''));
+        res.json({ deleted });
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          'API_HISTORY_DELETE_FAILED',
+          err instanceof Error ? err.message : 'Falha ao excluir histórico.'
+        );
+      }
+    }
+  );
+
+  app.get(
+    '/api/session/saved-assets',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const items = await listSavedAssets(appDb, req.verifiedUser!.id);
+        res.json({ items });
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          'SAVED_ASSETS_LOAD_FAILED',
+          err instanceof Error ? err.message : 'Falha ao listar ativos salvos.'
+        );
+      }
+    }
+  );
+
+  app.post(
+    '/api/session/saved-assets',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const b = (req.body ?? {}) as Record<string, unknown>;
+        const item = await upsertSavedAsset(appDb, req.verifiedUser!.id, {
+          sourceLabel: String(b.sourceLabel ?? ''),
+          title: String(b.title ?? ''),
+          subtitle: typeof b.subtitle === 'string' ? b.subtitle : undefined,
+          equipmentCode: typeof b.equipmentCode === 'string' ? b.equipmentCode : undefined,
+          voltageKv:
+            b.voltageKv === null || b.voltageKv === undefined ? null : Number(b.voltageKv),
+        });
+        res.status(201).json({ item });
+      } catch (err) {
+        sendError(
+          res,
+          400,
+          'SAVED_ASSET_SAVE_FAILED',
+          err instanceof Error ? err.message : 'Falha ao salvar ativo.'
+        );
+      }
+    }
+  );
+
+  app.delete(
+    '/api/session/saved-assets/:id',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const deleted = await deleteSavedAssetEntry(appDb, req.verifiedUser!.id, String(req.params.id ?? ''));
+        res.json({ deleted });
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          'SAVED_ASSET_DELETE_FAILED',
+          err instanceof Error ? err.message : 'Falha ao remover ativo.'
+        );
+      }
+    }
+  );
+
+  app.get(
+    '/api/session/search-history',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const items = await listSearchHistory(appDb, req.verifiedUser!.id);
+        res.json({ items });
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          'SEARCH_HISTORY_LOAD_FAILED',
+          err instanceof Error ? err.message : 'Falha ao listar histórico de buscas.'
+        );
+      }
+    }
+  );
+
+  app.post(
+    '/api/session/search-history',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const b = (req.body ?? {}) as Record<string, unknown>;
+        const item = await insertSearchHistory(appDb, req.verifiedUser!.id, {
+          scope: b.scope === 'sinmaps' ? 'sinmaps' : 'ckan',
+          query: String(b.query ?? ''),
+          resultCount: Number(b.resultCount ?? 0),
+        });
+        res.status(201).json({ item });
+      } catch (err) {
+        sendError(
+          res,
+          400,
+          'SEARCH_HISTORY_SAVE_FAILED',
+          err instanceof Error ? err.message : 'Falha ao salvar histórico de busca.'
+        );
+      }
+    }
+  );
+
+  app.delete(
+    '/api/session/search-history/:id',
+    requireAuthenticatedSession,
+    async (req: AuthedRequest, res: Response) => {
+      try {
+        const deleted = await deleteSearchHistoryEntry(appDb, req.verifiedUser!.id, String(req.params.id ?? ''));
+        res.json({ deleted });
+      } catch (err) {
+        sendError(
+          res,
+          500,
+          'SEARCH_HISTORY_DELETE_FAILED',
+          err instanceof Error ? err.message : 'Falha ao remover busca.'
+        );
+      }
+    }
+  );
 
   app.get(
     '/api/oim/tilejson',
@@ -2074,7 +2417,14 @@ export async function createApp(): Promise<ReturnType<typeof express>> {
     });
   } else {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        // Express middlewareMode in AI Studio / reverse-proxy envs has no WS upgrade port exposed;
+        // disabling HMR WS prevents unhandled WebSocket rejections in @vite/client.
+        hmr: false,
+        ws: false,
+        ...(process.env.DISABLE_HMR === 'true' ? { watch: null } : {}),
+      },
       appType: 'custom',
     });
     app.use(vite.middlewares);
@@ -2112,7 +2462,9 @@ export async function startServer(port = Number(process.env.PORT || 3000)) {
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, shutting down gracefully...`);
     server.close(() => {
-      process.exit(0);
+      void getAppDatabase()
+        .close()
+        .finally(() => process.exit(0));
     });
     setTimeout(() => process.exit(1), 8_000).unref();
   };
