@@ -1145,7 +1145,7 @@ async function executeMcpTool(name: string, rawArgs: Record<string, unknown>) {
   }
 }
 
-async function createApp() {
+export async function createApp(): Promise<ReturnType<typeof express>> {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -2095,7 +2095,16 @@ async function createApp() {
     });
   }
 
-  const port = Number(process.env.PORT || 3000);
+  return app;
+}
+
+/**
+ * Sobe o servidor HTTP. Separado de createApp() para que os testes de
+ * integração importem o app sem abrir porta (RUN_SERVER=false) e o
+ * exercitem em porta efêmera via app.listen(0).
+ */
+export async function startServer(port = Number(process.env.PORT || 3000)) {
+  const app = await createApp();
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`OpenInfraMap ONS SIN server listening on http://localhost:${port}`);
   });
@@ -2109,9 +2118,12 @@ async function createApp() {
   };
   process.once('SIGTERM', () => shutdown('SIGTERM'));
   process.once('SIGINT', () => shutdown('SIGINT'));
+  return server;
 }
 
-createApp().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+if (process.env.RUN_SERVER !== 'false') {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}

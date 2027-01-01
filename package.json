@@ -14,7 +14,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/utils/onsParsers.test.ts src/lib/sessionValidation.test.ts src/utils/vucValidator.test.ts src/utils/smartSearch.test.ts src/server/securityGuards.test.ts src/server/energyDataBrClient.test.ts src/shared/etanolDutosCatalog.test.ts src/lib/mapLayerControls.test.ts",
-    "test:coverage": "tsx --test --experimental-test-coverage src/utils/onsParsers.test.ts src/lib/sessionValidation.test.ts src/utils/vucValidator.test.ts src/utils/smartSearch.test.ts src/server/securityGuards.test.ts src/server/energyDataBrClient.test.ts src/shared/etanolDutosCatalog.test.ts src/lib/mapLayerControls.test.ts"
+    "test:coverage": "tsx --test --experimental-test-coverage src/utils/onsParsers.test.ts src/lib/sessionValidation.test.ts src/utils/vucValidator.test.ts src/utils/smartSearch.test.ts src/server/securityGuards.test.ts src/server/energyDataBrClient.test.ts src/shared/etanolDutosCatalog.test.ts src/lib/mapLayerControls.test.ts",
+    "test:integration": "RUN_SERVER=false NODE_ENV=production tsx --test tests/integration/health.test.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
