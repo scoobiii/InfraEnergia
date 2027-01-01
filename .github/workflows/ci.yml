@@ -27,7 +27,7 @@ jobs:
         with:
           repository: scoobiii/energy-data-br
           ref: feat/correcoes-e-cobertura-ons
-          path: ../energy-data-br
+          path: .edb-checkout
 
       - name: Install system binaries and WebGL/runtime libraries
         run: |
@@ -120,3 +120,5 @@ jobs:
 
       - name: Smoke test (energy-data-br real + fallback ONS live)
         run: npm run test:smoke
+        env:
+          EDB_DIR: ${{ github.workspace }}/.edb-checkout
