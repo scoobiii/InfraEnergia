@@ -25,7 +25,7 @@ export interface OimLegendItem {
 export interface OimLegendGroup {
   id: string;
   title: string;
-  sourceId: OimSourceId | 'ons_sin' | 'raster';
+  sourceId: OimSourceId | 'ons_sin' | 'raster' | 'ethanol';
   items: OimLegendItem[];
 }
 
@@ -95,6 +95,15 @@ export const OIM_COLORS = {
   nitrogen: '#5F1385',
   beer: '#BA7449',
   otherPipeline: '#FCB512',
+
+  // Ethanol pipelines (Logum / Transpetro / ANP / Infra S.A.)
+  ethanolCorridor: '#10b981',
+  ethanolTranspetro: '#14b8a6',
+  ethanolBranch: '#a3e635',
+  ethanolTerminalLogum: '#059669',
+  ethanolTerminalTranspetro: '#06b6d4',
+  ethanolTerminalMaritime: '#38bdf8',
+  ethanolPlant: '#f59e0b',
 } as const;
 
 export const OIM_VECTOR_SOURCES: OimSourceSpec[] = [
@@ -270,6 +279,51 @@ export const OIM_LEGEND_GROUPS: OimLegendGroup[] = [
       { label: 'Nitrogênio (N₂)', color: OIM_COLORS.nitrogen, shape: 'line' },
       { label: 'Cerveja', color: OIM_COLORS.beer, shape: 'line' },
       { label: 'Outras substâncias', color: OIM_COLORS.otherPipeline, shape: 'line' },
+    ],
+  },
+  {
+    id: 'ethanol',
+    title: 'Etanoldutos (Logum · ANP · Infra S.A.)',
+    sourceId: 'ethanol',
+    items: [
+      {
+        label: 'Corredor tronco Logum / OSBRA',
+        color: OIM_COLORS.ethanolCorridor,
+        shape: 'line',
+        note: 'Uberaba (MG) ↔ Ribeirão Preto ↔ Paulínia (SP)',
+      },
+      {
+        label: 'Integração Transpetro (OPASA/OSPLAN/OSRIO)',
+        color: OIM_COLORS.ethanolTranspetro,
+        shape: 'line',
+        note: 'Paulínia ↔ Grande SP ↔ Vale do Paraíba ↔ RJ',
+      },
+      {
+        label: 'Ramal metropolitano SP',
+        color: OIM_COLORS.ethanolBranch,
+        shape: 'dashed',
+        note: 'Barueri ↔ São Caetano do Sul ↔ Guarulhos',
+      },
+      {
+        label: 'Terminal Logum (ANP)',
+        color: OIM_COLORS.ethanolTerminalLogum,
+        shape: 'square',
+      },
+      {
+        label: 'Terminal terrestre Transpetro (ANP)',
+        color: OIM_COLORS.ethanolTerminalTranspetro,
+        shape: 'circle',
+      },
+      {
+        label: 'Terminal marítimo Ilha D’Água / TABG',
+        color: OIM_COLORS.ethanolTerminalMaritime,
+        shape: 'circle',
+      },
+      {
+        label: 'Usina de etanol (ANP)',
+        color: OIM_COLORS.ethanolPlant,
+        shape: 'circle',
+      },
     ],
   },
   {

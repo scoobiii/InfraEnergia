@@ -24,6 +24,8 @@ test('ALLOWED_UPSTREAM_HOSTS includes official ONS, OpenInfraMap, Photon, and No
     'dadosabertos.aneel.gov.br',
     'photon.komoot.io',
     'nominatim.openstreetmap.org',
+    'geo.infrasa.gov.br',
+    'gishub.anp.gov.br',
   ]) {
     assert.equal(ALLOWED_UPSTREAM_HOSTS.has(host), true, `Missing allowlisted host: ${host}`);
   }

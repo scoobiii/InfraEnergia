@@ -13,6 +13,8 @@ export const ALLOWED_UPSTREAM_HOSTS: ReadonlySet<string> = new Set([
   'dadosabertos.aneel.gov.br',
   'photon.komoot.io',
   'nominatim.openstreetmap.org',
+  'geo.infrasa.gov.br',
+  'gishub.anp.gov.br',
 ]);
 
 export interface UrlValidationResult {

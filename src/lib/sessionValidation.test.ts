@@ -30,6 +30,8 @@ test('sanitizeLayerPrefs keeps only allowlisted boolean keys', () => {
     oimLabels: true,
     oimBoundaries: false,
     oimOsmosePower: true,
+    oimEthanolPipelines: true,
+    oimEthanolPlants: false,
     // @ts-expect-error testing runtime key rejection
     secretPassword: 'oops',
   });
@@ -39,6 +41,8 @@ test('sanitizeLayerPrefs keeps only allowlisted boolean keys', () => {
     oimLabels: true,
     oimBoundaries: false,
     oimOsmosePower: true,
+    oimEthanolPipelines: true,
+    oimEthanolPlants: false,
   });
 });
 

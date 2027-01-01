@@ -13,6 +13,14 @@ import {
   OIM_VECTOR_SOURCES,
   ONS_CAPACIDADE_GERACAO_URL,
 } from './src/shared/oimLayersCatalog.ts';
+import type { Feature, FeatureCollection, Point } from 'geojson';
+import {
+  buildAnpWfsFeatureUrl,
+  buildInfrasaCorridorQueryUrl,
+  enrichCorridorPipelineFeature,
+  enrichEthanolTerminalFeature,
+  isCorridorTerminal,
+} from './src/shared/etanolDutosCatalog.ts';
 import {
   ONS_API_CATALOG,
   RESTRICTED_ARCGIS_FOLDERS,
@@ -1439,6 +1447,118 @@ async function createApp() {
         502,
         'SINDAT_GEOJSON_FAILED',
         err instanceof Error ? err.message : 'Erro ao carregar camada do SINmaps'
+      );
+    }
+  });
+
+  app.get('/api/etanoldutos/pipelines', async (_req: Request, res: Response) => {
+    const cacheKey = 'etanoldutos:pipelines';
+    const hit = getCached<FeatureCollection>(cacheKey);
+    if (hit) {
+      res.json(hit.data);
+      return;
+    }
+    try {
+      const url = buildInfrasaCorridorQueryUrl();
+      const resp = await safeUpstreamFetch(url, { headers: { Accept: 'application/json' } }, 25_000);
+      if (!resp.ok) {
+        sendError(res, 502, 'INFRASA_UPSTREAM_HTTP', `Infra S.A. respondeu HTTP ${resp.status}`);
+        return;
+      }
+      const raw = (await resp.json()) as FeatureCollection;
+      if (raw.type !== 'FeatureCollection' || !Array.isArray(raw.features)) {
+        sendError(res, 502, 'INFRASA_INVALID_GEOJSON', 'Resposta da Infra S.A. fora do formato GeoJSON.');
+        return;
+      }
+      const enriched: FeatureCollection = {
+        type: 'FeatureCollection',
+        features: raw.features.map((f) => enrichCorridorPipelineFeature(f)),
+      };
+      setCached(cacheKey, enriched, 30 * 60 * 1000);
+      res.json(enriched);
+    } catch (err) {
+      sendError(
+        res,
+        502,
+        'INFRASA_PIPELINES_FAILED',
+        err instanceof Error ? err.message : 'Erro ao consultar dutos oficiais da Infra S.A.'
+      );
+    }
+  });
+
+  app.get('/api/etanoldutos/terminals', async (_req: Request, res: Response) => {
+    const cacheKey = 'etanoldutos:terminals';
+    const hit = getCached<FeatureCollection<Point>>(cacheKey);
+    if (hit) {
+      res.json(hit.data);
+      return;
+    }
+    try {
+      const url = buildAnpWfsFeatureUrl('BD_ANP:TERMINAISLIQ', 1000);
+      const resp = await safeUpstreamFetch(url, { headers: { Accept: 'application/json' } }, 25_000);
+      if (!resp.ok) {
+        sendError(res, 502, 'ANP_TERMINALS_HTTP', `ANP GeoServer respondeu HTTP ${resp.status}`);
+        return;
+      }
+      const raw = (await resp.json()) as FeatureCollection<Point>;
+      if (raw.type !== 'FeatureCollection' || !Array.isArray(raw.features)) {
+        sendError(res, 502, 'ANP_INVALID_GEOJSON', 'Resposta da ANP fora do formato GeoJSON.');
+        return;
+      }
+      const filtered: FeatureCollection<Point> = {
+        type: 'FeatureCollection',
+        features: raw.features
+          .filter((f): f is Feature<Point> => {
+            return (
+              f.geometry?.type === 'Point' &&
+              isCorridorTerminal((f.properties ?? {}) as Record<string, unknown>)
+            );
+          })
+          .map((f) => enrichEthanolTerminalFeature(f)),
+      };
+      setCached(cacheKey, filtered, 30 * 60 * 1000);
+      res.json(filtered);
+    } catch (err) {
+      sendError(
+        res,
+        502,
+        'ANP_TERMINALS_FAILED',
+        err instanceof Error ? err.message : 'Erro ao consultar terminais oficiais da ANP'
+      );
+    }
+  });
+
+  app.get('/api/etanoldutos/plants', async (_req: Request, res: Response) => {
+    const cacheKey = 'etanoldutos:plants';
+    const hit = getCached<FeatureCollection<Point>>(cacheKey);
+    if (hit) {
+      res.json(hit.data);
+      return;
+    }
+    try {
+      const url = buildAnpWfsFeatureUrl('BD_ANP:USINAS_DE_ETANOL', 1000);
+      const resp = await safeUpstreamFetch(url, { headers: { Accept: 'application/json' } }, 25_000);
+      if (!resp.ok) {
+        sendError(res, 502, 'ANP_PLANTS_HTTP', `ANP GeoServer respondeu HTTP ${resp.status}`);
+        return;
+      }
+      const raw = (await resp.json()) as FeatureCollection<Point>;
+      if (raw.type !== 'FeatureCollection' || !Array.isArray(raw.features)) {
+        sendError(res, 502, 'ANP_INVALID_GEOJSON', 'Resposta da ANP fora do formato GeoJSON.');
+        return;
+      }
+      const enriched: FeatureCollection<Point> = {
+        type: 'FeatureCollection',
+        features: raw.features.filter((f) => f.geometry?.type === 'Point'),
+      };
+      setCached(cacheKey, enriched, 30 * 60 * 1000);
+      res.json(enriched);
+    } catch (err) {
+      sendError(
+        res,
+        502,
+        'ANP_PLANTS_FAILED',
+        err instanceof Error ? err.message : 'Erro ao consultar usinas de etanol oficiais da ANP'
       );
     }
   });

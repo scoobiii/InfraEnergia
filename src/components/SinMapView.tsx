@@ -5,7 +5,6 @@ import {
   ScaleControl,
   setWorkerUrl,
   type ExpressionSpecification,
-  type FilterSpecification,
   type GeoJSONSource,
   type MapLayerMouseEvent,
 } from 'maplibre-gl';
@@ -32,7 +31,22 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { VoltageFilterId } from '../lib/sessionValidation';
+import {
+  OIM_CAMADAS_HEATMAPS,
+  OIM_CAMADAS_INFRASTRUCTURE,
+  OIM_CAMADAS_OVERLAYS,
+  OIM_CAMADAS_VALIDATION,
+  buildAcVoltageFilter,
+  buildOsmFeatureUrl,
+  formatEthanolInspectorCard,
+} from '../lib/mapLayerControls';
 import { saveUserAsset } from '../lib/userSessionStore';
+import {
+  ETHANOL_COLORS,
+  LOGUM_DEAL_FACTS,
+  computeEthanolNetworkSummary,
+  computeEthanolTrucksAvoidedPerDay,
+} from '../shared/etanolDutosCatalog';
 import {
   OIM_BLACK_MARBLE_URL,
   OIM_COLORS,
@@ -191,29 +205,6 @@ const OIM_OTHER_PIPELINE_COLOR_EXPR: ExpressionSpecification = [
   OIM_COLORS.otherPipeline,
 ];
 
-function buildAcFilter(
-  voltageFilter: VoltageFilterId,
-  visible: boolean
-): FilterSpecification {
-  if (!visible) return ['==', ['get', 'OBJECTID'], -1];
-  switch (voltageFilter) {
-    case 'hvdc':
-      return ['==', ['get', 'OBJECTID'], -1];
-    case '500':
-      return ['>=', ['coalesce', ['to-number', ['get', 'VN']], 0], 500];
-    case '230':
-      return [
-        'all',
-        ['>=', ['coalesce', ['to-number', ['get', 'VN']], 0], 230],
-        ['<', ['coalesce', ['to-number', ['get', 'VN']], 0], 500],
-      ];
-    case 'low':
-      return ['<', ['coalesce', ['to-number', ['get', 'VN']], 0], 230];
-    default:
-      return ['all'];
-  }
-}
-
 function getOimSourceUrl(id: string): string {
   const src = OIM_VECTOR_SOURCES.find((s) => s.id === id);
   return src?.tileUrlTemplate ?? '';
@@ -250,6 +241,8 @@ const DEFAULT_LAYER_PREFS = {
   oimLabels: true,
   oimBoundaries: true,
   oimOsmosePower: false,
+  oimEthanolPipelines: true,
+  oimEthanolPlants: false,
   globeMode: true,
 };
 
@@ -312,6 +305,12 @@ export function SinMapView({
   const [onsCollections, setOnsCollections] = useState<
     Partial<Record<0 | 1 | 2 | 3, FeatureCollection>>
   >({});
+
+  // Live official EtanolDutos (Infra S.A. / ANP) collections
+  const [ethanolPipelines, setEthanolPipelines] = useState<FeatureCollection | null>(null);
+  const [ethanolTerminals, setEthanolTerminals] = useState<FeatureCollection<Point> | null>(null);
+  const [ethanolPlants, setEthanolPlants] = useState<FeatureCollection<Point> | null>(null);
+  const [ethanolError, setEthanolError] = useState<string | null>(null);
 
   // Custom user layer state (CSV / GeoJSON)
   const [customLayer, setCustomLayer] = useState<CustomLayerState | null>(null);
@@ -404,7 +403,7 @@ export function SinMapView({
       }
 
       if (map.getLayer('ons-ac-lines')) {
-        map.setFilter('ons-ac-lines', buildAcFilter(voltageFilter, layerPrefs.ons2));
+        map.setFilter('ons-ac-lines', buildAcVoltageFilter(voltageFilter, layerPrefs.ons2));
       }
       if (map.getLayer('ons-hvdc-lines')) {
         const showHvdc =
@@ -421,6 +420,12 @@ export function SinMapView({
         layerPrefs.oimPower
       );
       safeSetVisibility(map, ['oim-power-issues'], layerPrefs.oimOsmosePower);
+      safeSetVisibility(
+        map,
+        ['etanoldutos-lines', 'etanoldutos-lines-branch', 'etanoldutos-terminals'],
+        layerPrefs.oimEthanolPipelines
+      );
+      safeSetVisibility(map, ['etanoldutos-plants'], layerPrefs.oimEthanolPlants);
       safeSetVisibility(map, ['oim-solar-heatmap'], layerPrefs.oimSolar);
       safeSetVisibility(
         map,
@@ -871,7 +876,89 @@ export function SinMapView({
         },
       });
 
+      // Etanoldutos (Infra S.A. / ONTL + ANP official GeoServer WFS)
+      map.addSource('etanoldutos-pipelines-src', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'etanoldutos-lines',
+        type: 'line',
+        source: 'etanoldutos-pipelines-src',
+        filter: ['!=', ['get', 'corridor_role'], 'ramal_metropolitano_sp'],
+        paint: {
+          'line-color': [
+            'match',
+            ['get', 'corridor_role'],
+            'corredor_logum_osbra',
+            ETHANOL_COLORS.corridorLogum,
+            ETHANOL_COLORS.transpetroIntegration,
+          ],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 3, 2.4, 7, 3.8, 12, 5.2],
+          'line-opacity': 0.95,
+        },
+      });
+      map.addLayer({
+        id: 'etanoldutos-lines-branch',
+        type: 'line',
+        source: 'etanoldutos-pipelines-src',
+        filter: ['==', ['get', 'corridor_role'], 'ramal_metropolitano_sp'],
+        paint: {
+          'line-color': ETHANOL_COLORS.urbanBranch,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 3, 2.2, 8, 3.6, 12, 4.8],
+          'line-dasharray': [2, 1.4],
+          'line-opacity': 0.95,
+        },
+      });
+
+      map.addSource('etanoldutos-terminals-src', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'etanoldutos-terminals',
+        type: 'circle',
+        source: 'etanoldutos-terminals-src',
+        paint: {
+          'circle-color': [
+            'match',
+            ['get', 'terminal_role'],
+            'logum_terminal',
+            ETHANOL_COLORS.terminalLogum,
+            'transpetro_maritimo',
+            ETHANOL_COLORS.terminalMaritime,
+            ETHANOL_COLORS.terminalTranspetro,
+          ],
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 3.6, 8, 6.2, 12, 8.5],
+          'circle-stroke-width': 1.4,
+          'circle-stroke-color': '#ecfdf5',
+          'circle-opacity': 0.96,
+        },
+      });
+
+      map.addSource('etanoldutos-plants-src', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'etanoldutos-plants',
+        type: 'circle',
+        source: 'etanoldutos-plants-src',
+        layout: { visibility: 'none' },
+        paint: {
+          'circle-color': ETHANOL_COLORS.ethanolPlant,
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 3, 2.4, 8, 4.8, 12, 7],
+          'circle-stroke-width': 0.9,
+          'circle-stroke-color': '#451a03',
+          'circle-opacity': 0.9,
+        },
+      });
+
       const inspectableLayers = [
+        'etanoldutos-terminals',
+        'etanoldutos-lines',
+        'etanoldutos-lines-branch',
+        'etanoldutos-plants',
         'ons-hvdc-lines',
         'ons-ac-lines',
         'ons-plants-layer',
@@ -948,13 +1035,21 @@ export function SinMapView({
           return;
         }
 
+        if (
+          lid === 'etanoldutos-lines' ||
+          lid === 'etanoldutos-lines-branch' ||
+          lid === 'etanoldutos-terminals' ||
+          lid === 'etanoldutos-plants'
+        ) {
+          const normalizedLid =
+            lid === 'etanoldutos-lines-branch' ? 'etanoldutos-lines' : lid;
+          const card = formatEthanolInspectorCard(normalizedLid, props);
+          setSelected({ ...card, properties: props });
+          return;
+        }
+
         if (lid === 'oim-power-issues') {
-          const osmIdRaw = props.osm_id ?? props.id;
-          const osmType = top.geometry.type === 'Point' ? 'node' : 'way';
-          const osmUrl =
-            osmIdRaw && Number.isFinite(Number(osmIdRaw))
-              ? `https://www.openstreetmap.org/${osmType}/${Math.abs(Number(osmIdRaw))}`
-              : undefined;
+          const osmUrl = buildOsmFeatureUrl(props.osm_id ?? props.id, top.geometry.type);
           setSelected({
             sourceLabel: 'OpenInfraMap · Osmose QA',
             title: String(props.title || props.subtitle || props.item || 'Alerta de validação OSM'),
@@ -971,12 +1066,7 @@ export function SinMapView({
         }
 
         // OpenInfraMap vector feature live OSM tag inspection
-        const osmIdRaw = props.osm_id ?? props.id;
-        const osmType = top.geometry.type === 'Point' ? 'node' : 'way';
-        const osmUrl =
-          osmIdRaw && Number.isFinite(Number(osmIdRaw))
-            ? `https://www.openstreetmap.org/${osmType}/${Math.abs(Number(osmIdRaw))}`
-            : undefined;
+        const osmUrl = buildOsmFeatureUrl(props.osm_id ?? props.id, top.geometry.type);
         setSelected({
           sourceLabel: `OpenInfraMap · ${lid.replace(/^oim-/, '').replace(/-/g, ' ')}`,
           title: String(props.name || props.operator || props.substance || 'Feição OpenInfraMap'),
@@ -1077,6 +1167,58 @@ export function SinMapView({
       cancelled = true;
     };
   }, [mapReady]);
+
+  // Load live official EtanolDutos topology (Infra S.A. / ONTL + ANP GeoServer WFS)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    let cancelled = false;
+
+    async function loadEtanolDutos() {
+      setEthanolError(null);
+      try {
+        const [pResp, tResp, uResp] = await Promise.all([
+          fetch('/api/etanoldutos/pipelines'),
+          fetch('/api/etanoldutos/terminals'),
+          fetch('/api/etanoldutos/plants'),
+        ]);
+        if (!pResp.ok) throw new Error(`Dutos Infra S.A. HTTP ${pResp.status}`);
+        if (!tResp.ok) throw new Error(`Terminais ANP HTTP ${tResp.status}`);
+        if (!uResp.ok) throw new Error(`Usinas ANP HTTP ${uResp.status}`);
+        const [pData, tData, uData] = (await Promise.all([
+          pResp.json(),
+          tResp.json(),
+          uResp.json(),
+        ])) as [FeatureCollection, FeatureCollection<Point>, FeatureCollection<Point>];
+        if (cancelled) return;
+
+        const activeMap = mapRef.current;
+        (activeMap?.getSource('etanoldutos-pipelines-src') as GeoJSONSource | undefined)?.setData(pData);
+        (activeMap?.getSource('etanoldutos-terminals-src') as GeoJSONSource | undefined)?.setData(tData);
+        (activeMap?.getSource('etanoldutos-plants-src') as GeoJSONSource | undefined)?.setData(uData);
+
+        setEthanolPipelines(pData);
+        setEthanolTerminals(tData);
+        setEthanolPlants(uData);
+      } catch (err) {
+        if (!cancelled) {
+          setEthanolError(
+            err instanceof Error ? err.message : 'Erro ao carregar malha de etanoldutos.'
+          );
+        }
+      }
+    }
+
+    void loadEtanolDutos();
+    return () => {
+      cancelled = true;
+    };
+  }, [mapReady]);
+
+  const ethanolSummary = useMemo(
+    () => computeEthanolNetworkSummary(ethanolPipelines, ethanolTerminals, ethanolPlants),
+    [ethanolPipelines, ethanolTerminals, ethanolPlants]
+  );
 
   // Sync reservoirs GeoJSON
   useEffect(() => {
@@ -1603,6 +1745,59 @@ export function SinMapView({
                 ))}
               </div>
 
+              {/* EtanolDutos (Logum / Transpetro / ANP / Infra S.A.) */}
+              <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                <div className="text-[11px] font-semibold text-emerald-300">
+                  Etanoldutos (Logum · ANP · Infra S.A.)
+                </div>
+                <label className="flex items-center justify-between gap-2 cursor-pointer text-[11px] text-slate-200 hover:text-white">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={layerPrefs.oimEthanolPipelines}
+                      onChange={() => togglePref('oimEthanolPipelines')}
+                      className="accent-emerald-500"
+                    />
+                    <span className="truncate">Dutos & Terminais</span>
+                  </span>
+                  <span className="font-mono text-slate-400 tabular-nums shrink-0">
+                    {ethanolSummary.pipelineSegments > 0
+                      ? `${ethanolSummary.pipelineLengthKm.toLocaleString('pt-BR')} km`
+                      : '—'}
+                  </span>
+                </label>
+                <label className="flex items-center justify-between gap-2 cursor-pointer text-[11px] text-slate-200 hover:text-white">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={layerPrefs.oimEthanolPlants}
+                      onChange={() => togglePref('oimEthanolPlants')}
+                      className="accent-amber-500"
+                    />
+                    <span className="truncate">Usinas de etanol (ANP)</span>
+                  </span>
+                  <span className="font-mono text-slate-400 tabular-nums shrink-0">
+                    {ethanolSummary.ethanolPlantCount > 0
+                      ? ethanolSummary.ethanolPlantCount.toLocaleString('pt-BR')
+                      : '—'}
+                  </span>
+                </label>
+                {ethanolError ? (
+                  <div className="text-[10px] text-rose-300">{ethanolError}</div>
+                ) : (
+                  <div className="text-[10px] text-slate-400 leading-snug bg-emerald-950/25 border border-emerald-800/40 rounded px-2 py-1.5 space-y-0.5">
+                    <div>
+                      Logum/Petrobras: R$ {LOGUM_DEAL_FACTS.totalPriceMillionBrl} mi (70%) ·{' '}
+                      {LOGUM_DEAL_FACTS.harvest2025_2026VolumeMillionM3}M m³/ano
+                    </div>
+                    <div>
+                      ~{computeEthanolTrucksAvoidedPerDay(LOGUM_DEAL_FACTS.harvest2025_2026VolumeMillionM3)} carretas/dia retiradas ·{' '}
+                      {ethanolSummary.terminalCount} terminais ({ethanolSummary.logumTerminalCount} Logum)
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Custom layer importer trigger */}
               <div className="pt-2 border-t border-slate-800 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
@@ -1794,12 +1989,7 @@ export function SinMapView({
               {/* Sobreposições */}
               <div className="space-y-1.5 pt-2.5 border-t border-slate-700/60">
                 <div className="text-[11px] font-semibold text-slate-300">Sobreposições</div>
-                {(
-                  [
-                    ['oimLabels', 'Rótulos'],
-                    ['oimBoundaries', 'Limites'],
-                  ] as const
-                ).map(([key, label]) => (
+                {OIM_CAMADAS_OVERLAYS.map(({ key, label }) => (
                   <label
                     key={key}
                     className="flex items-center justify-between gap-2 cursor-pointer hover:text-white"
@@ -1818,29 +2008,7 @@ export function SinMapView({
               {/* Mapas de calor */}
               <div className="space-y-1.5 pt-2.5 border-t border-slate-700/60">
                 <div className="text-[11px] font-semibold text-slate-300">Mapas de calor</div>
-                <label className="flex items-center justify-between gap-2 cursor-pointer hover:text-white">
-                  <span>Geração solar</span>
-                  <input
-                    type="checkbox"
-                    checked={layerPrefs.oimSolar}
-                    onChange={() => togglePref('oimSolar')}
-                    className="accent-sky-500 w-3.5 h-3.5 rounded-sm"
-                  />
-                </label>
-              </div>
-
-              {/* Infraestrutura */}
-              <div className="space-y-1.5 pt-2.5 border-t border-slate-700/60">
-                <div className="text-[11px] font-semibold text-slate-300">Infraestrutura</div>
-                {(
-                  [
-                    ['oimPower', 'Energia elétrica'],
-                    ['oimTelecom', 'Telecomunicações'],
-                    ['oimPetroleum', 'Petróleo e gás natural'],
-                    ['oimOtherPipeline', 'Outros dutos'],
-                    ['oimWater', 'Água'],
-                  ] as const
-                ).map(([key, label]) => (
+                {OIM_CAMADAS_HEATMAPS.map(({ key, label }) => (
                   <label
                     key={key}
                     className="flex items-center justify-between gap-2 cursor-pointer hover:text-white"
@@ -1856,18 +2024,48 @@ export function SinMapView({
                 ))}
               </div>
 
+              {/* Infraestrutura */}
+              <div className="space-y-1.5 pt-2.5 border-t border-slate-700/60">
+                <div className="text-[11px] font-semibold text-slate-300">Infraestrutura</div>
+                {OIM_CAMADAS_INFRASTRUCTURE.map(({ key, label }) => (
+                  <label
+                    key={key}
+                    className="flex items-center justify-between gap-2 cursor-pointer hover:text-white"
+                  >
+                    <span>{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={layerPrefs[key]}
+                      onChange={() => togglePref(key)}
+                      className={`w-3.5 h-3.5 rounded-sm ${
+                        key === 'oimEthanolPipelines'
+                          ? 'accent-emerald-500'
+                          : key === 'oimEthanolPlants'
+                            ? 'accent-amber-500'
+                            : 'accent-sky-500'
+                      }`}
+                    />
+                  </label>
+                ))}
+              </div>
+
               {/* Validação */}
               <div className="space-y-1.5 pt-2.5 border-t border-slate-700/60">
                 <div className="text-[11px] font-semibold text-slate-300">Validação</div>
-                <label className="flex items-center justify-between gap-2 cursor-pointer hover:text-white">
-                  <span>Osmose (Energia elétrica)</span>
-                  <input
-                    type="checkbox"
-                    checked={layerPrefs.oimOsmosePower}
-                    onChange={() => togglePref('oimOsmosePower')}
-                    className="accent-orange-500 w-3.5 h-3.5 rounded-sm"
-                  />
-                </label>
+                {OIM_CAMADAS_VALIDATION.map(({ key, label }) => (
+                  <label
+                    key={key}
+                    className="flex items-center justify-between gap-2 cursor-pointer hover:text-white"
+                  >
+                    <span>{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={layerPrefs[key]}
+                      onChange={() => togglePref(key)}
+                      className="accent-orange-500 w-3.5 h-3.5 rounded-sm"
+                    />
+                  </label>
+                ))}
               </div>
             </div>
           </aside>

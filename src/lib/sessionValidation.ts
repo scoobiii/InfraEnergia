@@ -88,6 +88,8 @@ export function sanitizeLayerPrefs(
     'oimLabels',
     'oimBoundaries',
     'oimOsmosePower',
+    'oimEthanolPipelines',
+    'oimEthanolPlants',
     'globeMode',
   ];
   const out: Record<string, boolean> = {};
