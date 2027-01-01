@@ -107,3 +107,9 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             | jq -e '.jsonrpc == "2.0" and (.result.tools | length > 0)'
+
+      - name: Integration tests (deterministic + auth, fast gate)
+        run: npm run test:integration:fast
+
+      - name: Smoke test (energy-data-br real + fallback ONS live)
+        run: npm run test:smoke

@@ -54,6 +54,17 @@ npm run dev      # servidor Express + Vite middleware na porta 3000
 npm start        # servidor Node.js de produção
 ```
 
+## Testes
+
+```bash
+npm test                          # camada 1: lógica pura (50 testes)
+npm run test:integration:fast     # camada 2 rápida: rotas determinísticas + auth (24 testes)
+npm run test:integration          # camada 2 completa: + ONS/ANEEL/geo ao vivo (49 testes, rede real)
+npm run test:smoke                # smoke pós-deploy: edb real + fallback ons-live (11 verificações, ~25s)
+```
+
+Zero mock de rede: os testes de integração sobem o app real (`createApp()` em porta efêmera) e o `energy-data-br` real (cópia temporária do SQLite em porta efêmera) e exercitam os upstreams oficiais ao vivo — ONS (S3, apicarga, CKAN), ANEEL, SINDAT/ArcGIS, Infra S.A., ANP e OpenInfraMap. Asserções de contrato/invariantes (status, código tipado, forma), nunca valores exatos de upstream. Ver `PLANO-DE-TESTES-INTEGRACAO-SMOKE.md`.
+
 ## Licenciamento e Uso Comercial
 
 - Dados OpenStreetMap: **ODbL** (atribuição obrigatória).

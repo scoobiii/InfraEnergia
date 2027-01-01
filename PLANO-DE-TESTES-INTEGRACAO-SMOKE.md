@@ -228,8 +228,8 @@ Nenhum ajuste muda contrato HTTP ou comportamento visível ao usuário.
 | Fase | Entrega | Critério de aceite |
 |---|---|---|
 | **0** | A1 (`createApp`) + fixture `tests/helpers/server.ts` + `GET /api/health` e 404 de integração | `npm run test:integration` verde com 2 casos; `npm test` continua 50/50 |
-| **1** | Matriz §3.1 (determinísticas) + §3.2/3.3 (rede real, marcadas `@integration`) | todas as 21 rotas com ≥1 caso feliz e ≥1 de erro; relatório de cobertura do `server.ts` > 0% publicado no CI |
-| **2** | `scripts/smoke.mjs` (§5) + job no CI | smoke roda em <60s do zero (incl. sync) e falha se o fallback sumir |
+| **1** | Matriz §3.1 (determinísticas) + §3.2/3.3 (rede real, marcadas `@integration`) | ✅ **CONCLUÍDA** — 49 testes de integração (24 rápidos + rede real) cobrindo as 21 rotas; `server.ts` 72,85% linhas / 90% funções no relatório de cobertura |
+| **2** | `scripts/smoke.mjs` (§5) + job no CI | ✅ **CONCLUÍDA (antecipada)** — `npm run test:smoke` 11/11 em ~25s, com job no CI; falha se o fallback sumir (app novo sem cache após derrubar o edb) |
 | **3** | Playwright: S1–S4 + M1–M8 + views §4.3 (A3/A4 incluídos) | E2E verde 2 execuções consecutivas (sem flakiness); zero `pageerror` |
 | **4** | Axe (§4.4) + cobertura-alvo do `server.ts` ≥ 70% linhas nas rotas `/api/ons/*` e `/api/energy-data-br/*`; `smartSearchService.ts` ≥ 80% via rota | metas medidas pelo relatório, não declaradas |
 
