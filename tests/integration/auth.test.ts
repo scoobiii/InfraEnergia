@@ -28,7 +28,7 @@ before(async () => {
 });
 
 after(async () => {
-  await fx.close();
+  await fx?.close();
   delete process.env.REQUIRE_API_AUTH;
 });
 

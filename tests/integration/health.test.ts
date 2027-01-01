@@ -16,7 +16,7 @@ before(async () => {
 });
 
 after(async () => {
-  await fx.close();
+  await fx?.close();
 });
 
 test('GET /api/health responde ok com bloco energyDataBr e hosts da allowlist', async () => {

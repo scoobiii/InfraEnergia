@@ -110,15 +110,8 @@ function stopChild(child: ChildProcess): Promise<void> {
 export async function startEdbFixture(opts: { sync?: boolean } = {}): Promise<EdbFixture> {
   const edbDir = resolveEdbDir();
   const sourceDb = process.env.EDB_SOURCE_DB || path.join(edbDir, 'energy-data-br.sqlite');
-  if (!existsSync(sourceDb)) {
-    throw new Error(
-      `SQLite do energy-data-br não encontrado em ${sourceDb}. ` +
-        'Clone scoobiii/energy-data-br ao lado do InfraEnergia ou defina EDB_DIR/EDB_SOURCE_DB.'
-    );
-  }
   const dir = mkdtempSync(path.join(os.tmpdir(), 'edb-fixture-'));
   const dbCopy = path.join(dir, 'energy-data-br.sqlite');
-  cpSync(sourceDb, dbCopy);
 
   const python = process.env.PYTHON || 'python3';
   const env: NodeJS.ProcessEnv = {
@@ -128,7 +121,22 @@ export async function startEdbFixture(opts: { sync?: boolean } = {}): Promise<Ed
       : edbDir,
   };
 
-  if (opts.sync) {
+  const edbPackageExists = existsSync(path.join(edbDir, 'energy_data_br', 'cli.py'));
+  if (!edbPackageExists) {
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error(
+      `Código do energy-data-br não encontrado em ${edbDir}. ` +
+        'Clone scoobiii/energy-data-br ao lado do InfraEnergia (../energy-data-br) ou defina EDB_DIR.'
+    );
+  }
+
+  // O SQLite NÃO é versionado: se não houver banco fonte (ex.: CI com
+  // checkout limpo), cria um temporário via sync-cobertura real do ONS.
+  const mustSync = opts.sync || !existsSync(sourceDb);
+  if (existsSync(sourceDb)) {
+    cpSync(sourceDb, dbCopy);
+  }
+  if (mustSync) {
     await runToExit(
       python,
       ['-m', 'energy_data_br.cli', 'sync-cobertura', '--dataset', 'all', '--db', dbCopy],

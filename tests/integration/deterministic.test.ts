@@ -2,21 +2,25 @@
  * Integração HTTP — Fase 1 (§3.1 + partes determinísticas de §3.4).
  *
  * Rotas sem upstream externo (ou com degradação oficial tipada), exercitadas
- * via fetch real contra o app real e o energy-data-br real (fixture com
- * cópia temporária do SQLite). Zero mock de rede.
+ * via fetch real contra o app real. Zero mock de rede.
+ *
+ * Esta suíte é o gate rápido do CI: NÃO depende do repo irmão
+ * energy-data-br nem de SQLite. Os casos que exigem o ETL real vivem em
+ * `ons-live.test.ts` (estado "edb no ar") e `fallback.test.ts` (estado
+ * "edb fora", que já prova o 502 tipado de /energy-data-br/*). Aqui o ETL
+ * fica deliberadamente fora do ar (porta morta), então status → 502.
  *
  * Env é fixado ANTES do import de server.ts (import dinâmico dentro do
  * `before`), porque REQUIRE_API_AUTH/Qwen/SINtegre são lidos em runtime.
  *
- * Executar: npm run test:integration
+ * Executar: npm run test:integration:fast
  */
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { startEdbFixture, type EdbFixture } from '../helpers/edbFixture.ts';
+import { findFreePort } from '../helpers/edbFixture.ts';
 import type { TestServerFixture } from '../helpers/httpServer.ts';
 
 let fx: TestServerFixture;
-let edb: EdbFixture;
 
 before(async () => {
   delete process.env.QWEN_API_URL;
@@ -24,16 +28,15 @@ before(async () => {
   delete process.env.ONS_SINTEGRE_USERNAME;
   delete process.env.ONS_SINTEGRE_PASSWORD;
   delete process.env.ONS_ARCGIS_TOKEN;
-  edb = await startEdbFixture();
-  process.env.ENERGY_DATA_BR_BASE_URL = edb.baseUrl;
+  const deadPort = await findFreePort();
+  process.env.ENERGY_DATA_BR_BASE_URL = `http://127.0.0.1:${deadPort}`;
   process.env.ENERGY_DATA_BR_MODE = 'hybrid';
   const { startTestServer } = await import('../helpers/httpServer.ts');
   fx = await startTestServer();
 });
 
 after(async () => {
-  await fx.close();
-  await edb.stop();
+  await fx?.close();
 });
 
 async function getJson(p: string): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -102,12 +105,13 @@ test('POST probe SINtegre sem credenciais → 401 SINTEGRE_CREDENTIALS_REQUIRED'
   assert.equal(body.slug, 'ApurTransmissao');
 });
 
-test('GET /api/energy-data-br/status com edb real no ar → 200 ok', async () => {
+test('GET /api/energy-data-br/status sem edb no ar → 502 ok=false com error', async () => {
   const { status, body } = await getJson('/api/energy-data-br/status');
-  assert.equal(status, 200);
-  assert.equal(body.ok, true);
+  assert.equal(status, 502);
+  assert.equal(body.ok, false);
   assert.equal(body.configured, true);
   assert.equal(body.mode, 'hybrid');
+  assert.equal(typeof body.error, 'string');
 });
 
 test('GET /api/energy-data-br/carga-serie com área inválida → 400 INVALID_QUERY', async () => {
@@ -116,12 +120,10 @@ test('GET /api/energy-data-br/carga-serie com área inválida → 400 INVALID_QU
   assert.equal(body.code, 'INVALID_QUERY');
 });
 
-test('GET /api/energy-data-br/carga-serie válida → 200 dataSource energy-data-br', async () => {
+test('GET /api/energy-data-br/carga-serie válida sem edb → 502 ENERGY_DATA_BR_UNAVAILABLE', async () => {
   const { status, body } = await getJson('/api/energy-data-br/carga-serie?area=S');
-  assert.equal(status, 200);
-  assert.equal(body.dataSource, 'energy-data-br');
-  assert.equal(body.area, 'S');
-  assert.ok(Array.isArray(body.data));
+  assert.equal(status, 502);
+  assert.equal(body.code, 'ENERGY_DATA_BR_UNAVAILABLE');
 });
 
 test('POST /api/assistant/qwen com body inválido → 400 INVALID_PROMPT', async () => {

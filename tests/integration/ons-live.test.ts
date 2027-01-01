@@ -28,8 +28,8 @@ before(async () => {
 });
 
 after(async () => {
-  await fx.close();
-  await edb.stop();
+  await fx?.close();
+  await edb?.stop();
 });
 
 async function getJson(p: string, timeoutMs = 90_000): Promise<{

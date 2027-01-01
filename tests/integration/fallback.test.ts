@@ -27,7 +27,7 @@ before(async () => {
 });
 
 after(async () => {
-  await fx.close();
+  await fx?.close();
 });
 
 async function getJson(p: string, timeoutMs = 120_000): Promise<{

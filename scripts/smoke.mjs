@@ -119,13 +119,35 @@ function printTable() {
 
 async function main() {
   const sourceDb = process.env.EDB_SOURCE_DB || path.join(edbDir, 'energy-data-br.sqlite');
-  if (!existsSync(sourceDb)) throw new Error(`SQLite do energy-data-br não encontrado: ${sourceDb}`);
   if (!existsSync(path.join(root, 'dist', 'index.html'))) {
     throw new Error('dist/ ausente — rode `npm run build` antes do smoke.');
   }
+  if (!existsSync(path.join(edbDir, 'energy_data_br', 'cli.py'))) {
+    throw new Error(
+      `Código do energy-data-br não encontrado em ${edbDir}. ` +
+        'Clone scoobiii/energy-data-br ao lado do InfraEnergia (../energy-data-br) ou defina EDB_DIR.'
+    );
+  }
 
   tmpDir = mkdtempSync(path.join(os.tmpdir(), 'edb-smoke-'));
-  cpSync(sourceDb, path.join(tmpDir, 'energy-data-br.sqlite'));
+  const tmpDb = path.join(tmpDir, 'energy-data-br.sqlite');
+  if (existsSync(sourceDb)) {
+    cpSync(sourceDb, tmpDb);
+  } else {
+    // SQLite não é versionado: em checkout limpo (CI), cria via sync real do ONS.
+    console.log('SQLite do edb ausente — sincronizando cobertura real do ONS (pode levar ~30s)...');
+    await new Promise((resolve, reject) => {
+      const sync = spawn(
+        python,
+        ['-m', 'energy_data_br.cli', 'sync-cobertura', '--dataset', 'all', '--db', tmpDb],
+        { cwd: edbDir, env: { ...process.env, PYTHONPATH: edbDir }, stdio: 'inherit' }
+      );
+      sync.once('error', reject);
+      sync.once('exit', (code) =>
+        code === 0 ? resolve() : reject(new Error(`sync-cobertura falhou (${code})`))
+      );
+    });
+  }
 
   const edbPort = keepUp ? 8000 : await findFreePort();
   const appPort = keepUp ? 3100 : await findFreePort();
